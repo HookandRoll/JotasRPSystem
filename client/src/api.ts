@@ -320,6 +320,10 @@ export const api = {
       role: string;
       tier: CharacterTier;
       threatTier?: ThreatTier;
+      status?: CharacterFile['status'];
+      subStatus?: CharacterFile['subStatus'];
+      subStatusNote?: string;
+      currentLocationId?: string;
       origin: 'user' | 'ai_original' | 'imported';
       sourceUrl: string;
       portraitUrl?: string;

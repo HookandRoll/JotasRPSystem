@@ -38,6 +38,8 @@ import {
   THREAT_TIER_META,
   type BestiaryEntry,
   type CharacterFile,
+  type CharacterStatus,
+  type CharacterSubStatus,
   type CharacterTier,
   type FactionKind,
   type FactionStance,
@@ -65,6 +67,10 @@ interface DraftCastMember {
   role: string;
   tier: CharacterTier;
   threatTier?: ThreatTier;
+  status?: CharacterStatus;
+  subStatus?: CharacterSubStatus;
+  subStatusNote?: string;
+  currentLocationId?: string;
   origin: 'user' | 'ai_original' | 'imported';
   sourceUrl: string;
   portraitUrl: string;
@@ -332,6 +338,10 @@ export function CampaignCreatorView({
       role: ch.role || 'Importado (Template)',
       tier: ch.tier || 'secondary',
       ...(ch.threatTier ? { threatTier: ch.threatTier } : {}),
+      ...(ch.status ? { status: ch.status } : {}),
+      ...(ch.subStatus ? { subStatus: ch.subStatus } : {}),
+      ...(ch.subStatusNote ? { subStatusNote: ch.subStatusNote } : {}),
+      ...(ch.currentLocationId ? { currentLocationId: ch.currentLocationId } : {}),
       origin: 'imported',
       sourceUrl: sourceLabel,
       portraitUrl: ch.portraitUrl || '',

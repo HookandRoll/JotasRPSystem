@@ -14,13 +14,17 @@ export interface ImportedConnectionDraft {
 }
 
 export const CHARACTER_BATCH_JSON_TEMPLATE = {
-  rps_template_version: 2,
+  rps_template_version: 3,
   characters: [
     {
       name: 'Logan (Wolverine)',
       role: 'Batedor / Combatente dos X-Men',
       tier: 'neutral',
       threatTier: 'elite',
+      status: 'active',
+      subStatus: 'available',
+      subStatusNote: 'De prontidão na mansão, desconfiado de visitantes novos',
+      currentLocationId: 'mansao_xmen',
       appearance:
         'Baixo e extremamente musculoso, cabelos escuros espetados nas laterais, costeletas marcadas, olhar feroz, jaqueta de couro surrada e cheiro de charuto.',
       personality:
@@ -105,6 +109,11 @@ export const BESTIARY_JSON_TEMPLATE = {
 export const CHARACTER_MARKDOWN_TEMPLATE = `# Nome: Ororo Munroe (Tempestade)
 Papel: Líder de Campo dos X-Men
 Categoria: ally
+Nível de Ameaça: boss
+Status: active
+Substatus: available
+Nota de Substatus: Coordenando o treino da equipe no pátio da mansão
+Local Inicial: mansao_xmen
 Aparência: Mulher alta e imponente de pele escura, longos cabelos brancos que flutuam quando usa seus poderes, olhos azuis intensos que brilham em branco sob tempestades.
 Personalidade: Serena, nobre, estratégica, compassiva mas implacável quando precisa proteger inocentes.
 Jeito de Falar: Voz firme, calma e eloquente; fala com autoridade natural e metáforas sutis da natureza sem perder objetividade em combate.
@@ -120,6 +129,11 @@ Tags: x-men, mutante, tempestade, lider
 # Nome: Erik Lehnsherr (Magneto)
 Papel: Líder da Irmandade de Mutantes
 Categoria: villain
+Nível de Ameaça: omega
+Status: active
+Substatus: on_mission
+Nota de Substatus: Reagrupando aliados fora do radar dos governos
+Local Inicial: asteroide_m
 Aparência: Homem imponente de cabelos prateados, postura aristocrática, capa carmesim e capacete metálico contra telepatia.
 Personalidade: Visionário, brilhante, orgulhoso, implacável com inimigos dos mutantes, mas respeita força e convicção genuína.
 Jeito de Falar: Culto, pausado, teatral e incisivo; trata adversários respeitados como iguais filosóficos e despreza hipocrisia.
@@ -136,9 +150,13 @@ export const CHARACTER_AI_PROMPT_TEMPLATE = `Preencha o template JSON abaixo par
 REGRAS:
 - Responda APENAS com um JSON válido exatamente nesse formato (sem texto antes ou depois).
 - "tier" deve ser um destes: "villain", "secondary", "tertiary", "ally" ou "neutral".
-- Capriche em "appearance" (visual físico), "personality", "speechStyle" (tom de voz, gírias, cadência), "exampleDialogue" (2 a 3 falas icônicas), "powersOrTraits" e "weaknesses".
+- "threatTier" deve ser um destes: "civilian" (Tier 0), "minion" (Tier 1), "trained" (Tier 2), "elite" (Tier 3), "boss" (Tier 4) ou "omega" (Tier 5) — isso calibra a dificuldade real nos dados (YZE / d20).
+- "status" deve ser: "active", "injured", "missing", "dead" ou "retired".
+- "subStatus" deve ser: "available", "training", "on_mission", "recovering", "captured", "in_hiding", "busy", "unconscious" ou "patrolling" (use "subStatusNote" para detalhar a situação momentânea sem alterar "appearance").
+- "currentLocationId" (opcional): slug do local inicial em snake_case (ex.: "mansao_xmen").
+- Capriche em "appearance" (traços físicos permanentes — nunca roupa temporária), "personality", "speechStyle" (tom de voz, gírias, cadência), "exampleDialogue" (2 a 3 falas icônicas), "powersOrTraits" e "weaknesses".
 - Em "actingSubtext", escreva APENAS sinais comportamentais/tiques observáveis (sem revelar o segredo bruto — isso vai para o Narrator atuar sem dar spoiler). Em "secrets", coloque os segredos reais (exclusivos do GMD/Keeper).
-- Opcionalmente, preencha também "factions" (facções/grupos/atores solo) e "relations" (relações de 6 eixos entre os personagens: affinity/trust/respect de -10 a 10, tension/fear de 0 a 10, attachment de 0 a 10 ou 11 a 20 quando isRomantic=true).
+- Opcionalmente, preencha também "factions" (facções/grupos/atores solo/círculos pessoais), "relations" (relações de 6 eixos entre os personagens: affinity/trust/respect de -10 a 10, tension/fear de 0 a 10, attachment de 0 a 10 ou 11 a 20 quando isRomantic=true), "bestiary" (tropas/capangas genéricos) e "locations" (incluindo "subLocations" para salas/alas internas).
 
 TEMPLATE JSON:
 ${JSON.stringify(CHARACTER_BATCH_JSON_TEMPLATE, null, 2)}

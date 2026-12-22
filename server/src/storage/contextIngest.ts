@@ -2,6 +2,8 @@ import {
   clampAttachment,
   type BestiaryEntry,
   type CharacterFile,
+  type CharacterStatus,
+  type CharacterSubStatus,
   type CharacterTier,
   type FactionKind,
   type FactionRelation,
@@ -14,6 +16,7 @@ import {
   type LocationScope,
   type LocationStatus,
   type LoreDocument,
+  type SubLocation,
   type ThreatTier,
 } from '@rps/shared';
 import { slugifyId } from './fileStore.js';
@@ -122,6 +125,40 @@ function normalizeThreatTier(raw: unknown): ThreatTier | undefined {
   return undefined;
 }
 
+function normalizeCharacterStatus(raw: unknown): CharacterStatus | undefined {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return undefined;
+  const s = String(raw)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase();
+  if (s === 'injured' || s.includes('ferid')) return 'injured';
+  if (s === 'missing' || s.includes('sumid') || s.includes('desaparec')) return 'missing';
+  if (s === 'dead' || s.includes('mort')) return 'dead';
+  if (s === 'retired' || s.includes('aposent')) return 'retired';
+  if (s === 'active' || s.includes('ativ')) return 'active';
+  return undefined;
+}
+
+function normalizeCharacterSubStatus(raw: unknown): CharacterSubStatus | undefined {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return undefined;
+  const s = String(raw)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase();
+  if (s === 'training' || s.includes('trein')) return 'training';
+  if (s === 'on_mission' || s.includes('missao') || s.includes('mission')) return 'on_mission';
+  if (s === 'recovering' || s.includes('recuper')) return 'recovering';
+  if (s === 'captured' || s.includes('captur') || s.includes('preso')) return 'captured';
+  if (s === 'in_hiding' || s.includes('escond') || s.includes('fuga') || s.includes('hiding')) return 'in_hiding';
+  if (s === 'busy' || s.includes('ocupad') || s.includes('pesquis')) return 'busy';
+  if (s === 'unconscious' || s.includes('inconsc') || s.includes('desmai')) return 'unconscious';
+  if (s === 'patrolling' || s.includes('patrulh')) return 'patrolling';
+  if (s === 'available' || s.includes('disponiv')) return 'available';
+  return undefined;
+}
+
 function toStringList(raw: unknown): string[] {
   if (Array.isArray(raw)) {
     return raw.map((x) => String(x).trim()).filter(Boolean);
@@ -173,6 +210,11 @@ function parseJsonCharacterObject(obj: Record<string, unknown>): (Partial<Charac
       : ['importado'];
 
   const threatTier = normalizeThreatTier(dataObj.threatTier ?? dataObj.threat ?? dataObj.threatLevel);
+  const status = normalizeCharacterStatus(dataObj.status);
+  const subStatus = normalizeCharacterSubStatus(dataObj.subStatus ?? dataObj.substatus);
+  const subStatusNote = String(dataObj.subStatusNote ?? '').trim().slice(0, 300);
+  const rawLoc = String(dataObj.currentLocationId ?? dataObj.locationId ?? '').trim();
+  const currentLocationId = rawLoc ? slugifyId(rawLoc, 'loc') : '';
 
   return {
     id: slugifyId(name, 'npc'),
@@ -180,6 +222,10 @@ function parseJsonCharacterObject(obj: Record<string, unknown>): (Partial<Charac
     role: String(dataObj.role ?? 'Importado (Template)').trim(),
     tier: normalizeTier(dataObj.tier),
     ...(threatTier ? { threatTier } : {}),
+    ...(status ? { status } : {}),
+    ...(subStatus ? { subStatus } : {}),
+    ...(subStatusNote ? { subStatusNote } : {}),
+    ...(currentLocationId ? { currentLocationId } : {}),
     origin: 'imported',
     appearance: appearance.slice(0, 1500),
     personality: personality.slice(0, 1000),
@@ -247,11 +293,25 @@ function parseMarkdownCharacterTemplate(rawText: string): Array<Partial<Characte
       Boolean(fields['aparencia'] || fields['appearance'] || fields['personalidade'] || fields['personality'] || fields['jeito de falar'] || fields['poderes'] || fields['papel']);
 
     if (name && hasTemplateKeys) {
+      const threatTier = normalizeThreatTier(
+        fields['nivel de ameaca'] || fields['ameaca'] || fields['threattier'] || fields['threat']
+      );
+      const status = normalizeCharacterStatus(fields['status']);
+      const subStatus = normalizeCharacterSubStatus(fields['substatus'] || fields['sub-status'] || fields['situacao']);
+      const subStatusNote = (fields['nota de substatus'] || fields['substatusnote'] || fields['detalhe de status'] || '').slice(0, 300);
+      const rawLoc = (fields['local inicial'] || fields['local atual'] || fields['currentlocationid'] || '').trim();
+      const currentLocationId = rawLoc ? slugifyId(rawLoc, 'loc') : '';
+
       parsed.push({
         id: slugifyId(name, 'npc'),
         name,
         role: fields['papel'] || fields['role'] || 'Importado (Template)',
         tier: normalizeTier(fields['categoria'] || fields['tier']),
+        ...(threatTier ? { threatTier } : {}),
+        ...(status ? { status } : {}),
+        ...(subStatus ? { subStatus } : {}),
+        ...(subStatusNote ? { subStatusNote } : {}),
+        ...(currentLocationId ? { currentLocationId } : {}),
         origin: 'imported',
         appearance: fields['aparencia'] || fields['appearance'] || fields['fisico'] || '',
         personality: fields['personalidade'] || fields['personality'] || '',
@@ -482,11 +542,34 @@ function normalizeLocationStatus(raw: unknown): LocationStatus {
   return 'intact';
 }
 
+function parseJsonSubLocationObject(obj: Record<string, unknown>): SubLocation | null {
+  const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+  if (!name) return null;
+  return {
+    id: slugifyId(typeof obj.id === 'string' && obj.id.trim() ? obj.id : name, 'sub'),
+    name: name.slice(0, 120),
+    floorOrWing: String(obj.floorOrWing ?? '').trim().slice(0, 120),
+    accessLevel: normalizeLocationAccessLevel(obj.accessLevel),
+    status: normalizeLocationStatus(obj.status),
+    description: String(obj.description ?? '').trim().slice(0, 800),
+    atmosphere: String(obj.atmosphere ?? '').trim().slice(0, 400),
+    currentState: String(obj.currentState ?? '').trim().slice(0, 300),
+    notableObjects: toStringList(obj.notableObjects).slice(0, 15),
+    typicalOccupants: toStringList(obj.typicalOccupants).slice(0, 15),
+  };
+}
+
 function parseJsonLocationObject(obj: Record<string, unknown>): Omit<LocationFile, 'updatedAt'> | null {
   const name = typeof obj.name === 'string' ? obj.name.trim() : '';
   if (!name) return null;
   const connected = Array.isArray(obj.connectedLocationIds)
     ? obj.connectedLocationIds.map((c) => slugifyId(String(c ?? ''), 'loc')).filter(Boolean)
+    : [];
+  const subLocations = Array.isArray(obj.subLocations)
+    ? obj.subLocations
+        .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
+        .map(parseJsonSubLocationObject)
+        .filter((s): s is SubLocation => s !== null)
     : [];
   return {
     id: slugifyId(typeof obj.id === 'string' && obj.id.trim() ? obj.id : name, 'loc'),
@@ -501,7 +584,7 @@ function parseJsonLocationObject(obj: Record<string, unknown>): Omit<LocationFil
     atmosphere: String(obj.atmosphere ?? '').trim().slice(0, 600),
     currentState: String(obj.currentState ?? 'Normal').trim().slice(0, 300) || 'Normal',
     features: toStringList(obj.features).slice(0, 12),
-    subLocations: [],
+    subLocations,
     hiddenCues: String(obj.hiddenCues ?? '').trim().slice(0, 600),
     secrets: toStringList(obj.secrets).slice(0, 10),
     connectedLocationIds: connected,

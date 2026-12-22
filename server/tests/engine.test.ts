@@ -636,6 +636,11 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
     if (jsonRes.kind === 'characters_batch') {
       expect(jsonRes.characters).toHaveLength(1);
       expect(jsonRes.characters[0].name).toContain('Logan');
+      expect(jsonRes.characters[0].threatTier).toBe('elite');
+      expect(jsonRes.characters[0].status).toBe('active');
+      expect(jsonRes.characters[0].subStatus).toBe('available');
+      expect(jsonRes.characters[0].subStatusNote).toContain('prontidão');
+      expect(jsonRes.characters[0].currentLocationId).toBe('mansao_xmen');
       expect(jsonRes.characters[0].speechStyle).toContain('curtas');
       expect(jsonRes.characters[0].exampleDialogue).toContain('discurso');
       expect(jsonRes.characters[0].weaknesses).toContain('Magnetismo');
@@ -735,6 +740,18 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
             status: 'intact',
             description: 'Nação-ilha com regime de trabalho forçado mutante.',
             features: ['Coleiras inibidoras'],
+            subLocations: [
+              {
+                id: 'cidadela_hammer_bay',
+                name: 'Cidadela de Hammer Bay',
+                floorOrWing: 'Centro Governamental',
+                accessLevel: 'restricted',
+                status: 'intact',
+                description: 'Sede administrativa dos Magistrados.',
+                notableObjects: ['Painel de controle das coleiras'],
+                typicalOccupants: ['Magistrados'],
+              },
+            ],
             secrets: ['Economia baseada em Mutados'],
           },
         ],
@@ -745,6 +762,9 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       expect(locsRes.locations).toHaveLength(1);
       expect(locsRes.locations[0].id).toBe('ilha_de_genosha');
       expect(locsRes.locations[0].features).toContain('Coleiras inibidoras');
+      expect(locsRes.locations[0].subLocations).toHaveLength(1);
+      expect(locsRes.locations[0].subLocations[0].id).toBe('cidadela_hammer_bay');
+      expect(locsRes.locations[0].subLocations[0].notableObjects).toContain('Painel de controle das coleiras');
     }
 
     // 2. Multi-character Markdown template (Ororo + Magneto)
@@ -753,10 +773,17 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
     if (mdRes.kind === 'characters_batch') {
       expect(mdRes.characters).toHaveLength(2);
       expect(mdRes.characters[0].name).toContain('Ororo');
+      expect(mdRes.characters[0].threatTier).toBe('boss');
+      expect(mdRes.characters[0].status).toBe('active');
+      expect(mdRes.characters[0].subStatus).toBe('available');
+      expect(mdRes.characters[0].currentLocationId).toBe('mansao_xmen');
       expect(mdRes.characters[0].speechStyle).toContain('firme');
       expect(mdRes.characters[0].actingSubtext).toContain('estática');
       expect(mdRes.characters[1].name).toContain('Magneto');
       expect(mdRes.characters[1].tier).toBe('villain');
+      expect(mdRes.characters[1].threatTier).toBe('omega');
+      expect(mdRes.characters[1].subStatus).toBe('on_mission');
+      expect(mdRes.characters[1].currentLocationId).toBe('asteroide_m');
       expect(mdRes.characters[1].exampleDialogue).toContain('gaiolas');
     }
 
