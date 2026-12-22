@@ -8,8 +8,15 @@ import {
   CHARACTER_MARKDOWN_TEMPLATE,
   computeRelationProfile,
   computeRelationTier,
+  computeRequiredSuccesses,
+  getYzeAttributeUpgradeCost,
+  getYzePowerUpgradeCost,
+  getYzeSkillUpgradeCost,
+  resolveProgressionMode,
 } from '@rps/shared';
-import { rollLiteDnD, rollYze, pushYzeRoll } from '../src/rules/diceEngine.js';
+import { rollLiteDnD, rollYze, pushYzeRoll, formatRollResultText } from '../src/rules/diceEngine.js';
+import { RollSession } from '../src/rules/rollSession.js';
+import { spendPlayerXp } from '../src/rules/xpEngine.js';
 import {
   advanceTimelineClock,
   describeDaylightForClock,
@@ -23,6 +30,7 @@ import { parseUploadedFile } from '../src/storage/contextIngest.js';
 import { generatePortraitImage } from '../src/storage/portraitEngine.js';
 import {
   AgentOrchestrator,
+  applyCombatUpdateToTrackers,
   clampScmRelationUpsertsForEpisode,
   evaluateArcAdvancementGate,
   parseNarratorDirectives,
@@ -1590,5 +1598,422 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
     expect(batch3[0].tensionDelta).toBe(5);
     expect(batch3[0].fearDelta).toBe(4);
     expect(batch3[0].respectDelta).toBe(-4);
+  });
+
+  it('guarantees YZE successes via Heroic Points (pre-roll, post-roll, and preserved across Push Roll)', async () => {
+    // 1. Unit engine: pre-roll Heroic Point guarantees 1 success even when all dice fail, and survives Push Roll
+    const initial = rollYze(
+      {
+        system: 'hero_world_yze',
+        reason: 'Segurar o helicóptero em queda',
+        attribute: 'Força',
+        baseDice: 2,
+        skillDice: 1,
+        powerDice: 0,
+        modifier: 0,
+        heroPointsSpent: 1,
+      },
+      sequenceRng([2, 3, 4])
+    );
+    expect(initial.heroicSuccesses).toBe(1);
+    expect(initial.successes).toBe(1);
+    expect(formatRollResultText(initial)).toContain('+1 Ponto(s) Heroico(s)');
+
+    const pushed = pushYzeRoll(initial, sequenceRng([6, 2, 3]));
+    expect(pushed.heroicSuccesses).toBe(1);
+    expect(pushed.successes).toBe(2); // 1 rolled 6 + 1 guaranteed Heroic success
+
+    // 2. RollSession integration: deducts heroPoints from player sheet pre-roll & post-roll, rejects overspend
+    const snap = await store.createCampaign({
+      name: 'Heroic Roller Test',
+      system: 'hero_world_yze',
+      playerName: 'Nova',
+    });
+    await orchestrator.planNewSeason(snap.meta.id, {
+      premise: 'Teste de Pontos Heroicos',
+      plotSeeds: [],
+      activate: true,
+    });
+    const session = new RollSession(store);
+
+    const rolled = await session.roll(snap.meta.id, {
+      system: 'hero_world_yze',
+      reason: 'Desviar do laser',
+      attribute: 'Agilidade',
+      baseDice: 2,
+      skillDice: 1,
+      powerDice: 0,
+      modifier: 0,
+      heroPointsSpent: 1,
+    });
+    expect(rolled.system).toBe('hero_world_yze');
+    if (rolled.system === 'hero_world_yze') {
+      expect(rolled.heroicSuccesses).toBe(1);
+      expect(rolled.successes).toBeGreaterThanOrEqual(1);
+    }
+    let player = await store.getPlayer(snap.meta.id);
+    expect(player.system === 'hero_world_yze' ? player.heroPoints : -1).toBe(2);
+
+    // Spend 1 more Heroic Point post-roll to guarantee an extra success/stunt
+    const boosted = await session.spendHeroPoint(snap.meta.id, rolled.id, 1);
+    expect(boosted.heroicSuccesses).toBe(2);
+    expect(boosted.successes).toBe((rolled.system === 'hero_world_yze' ? rolled.successes : 0) + 1);
+    player = await store.getPlayer(snap.meta.id);
+    expect(player.system === 'hero_world_yze' ? player.heroPoints : -1).toBe(1);
+
+    // Trying to spend 2 when only 1 remains must fail cleanly without mutating player sheet
+    await expect(session.spendHeroPoint(snap.meta.id, rolled.id, 2)).rejects.toThrow(/insuficientes/i);
+    player = await store.getPlayer(snap.meta.id);
+    expect(player.system === 'hero_world_yze' ? player.heroPoints : -1).toBe(1);
+  });
+
+  it('supports YZE Ally Help, Stress Dice (success + panic), Heroic Push-Bane absorption, and Stunts', async () => {
+    // 1. Ally help (+2 skill dice) + Stress dice (6 = success, 1 = stressBane/panic)
+    const yzeWithStress = rollYze(
+      {
+        system: 'hero_world_yze',
+        reason: 'Conter o reator sob pressão',
+        attribute: 'Mente',
+        baseDice: 1,
+        skillDice: 1,
+        powerDice: 0,
+        helpDice: 2,
+        stressDice: 2,
+        modifier: 0,
+      },
+      sequenceRng([2, 3, 4, 5, 6, 1]) // 1 base [2], 3 skill [3,4,5], 2 stress [6, 1]
+    );
+    expect(yzeWithStress.dice.filter((d) => d.kind === 'skill')).toHaveLength(3);
+    expect(yzeWithStress.dice.filter((d) => d.kind === 'stress')).toHaveLength(2);
+    expect(yzeWithStress.successes).toBe(1);
+    expect(yzeWithStress.stressBanes).toBe(1);
+    expect(formatRollResultText(yzeWithStress)).toContain('Sobrecarga/Pânico de Stress');
+
+    // 2. RollSession: Push bane absorption via Heroic Point & Stunt selection with Stress relief
+    const snap = await store.createCampaign({
+      name: 'YZE Full Roller Test',
+      system: 'hero_world_yze',
+      playerName: 'Tempest',
+    });
+    await orchestrator.planNewSeason(snap.meta.id, {
+      premise: 'Teste YZE Completo',
+      plotSeeds: [],
+      activate: true,
+    });
+    const session = new RollSession(store);
+
+    // Seed a staged pushed roll with 1 base bane + 1 power bane + 3 successes & matching sheet damage
+    const ep = await store.getEpisode(snap.meta.id, 'season_01', 'arc_01', 'ep_01');
+    const pInit = await store.getPlayer(snap.meta.id);
+    if (pInit.system !== 'hero_world_yze') throw new Error('expected yze');
+    pInit.attributes['Força'].current = 2; // lost 1 from push
+    pInit.stress = 2; // +1 from push +1 prior
+    pInit.heroPoints = 3;
+    await store.savePlayer(snap.meta.id, pInit);
+    await store.writeRecord(snap.meta.id, 'pushes', 'roll_yze_1', { applyTrauma: true });
+    await store.saveEpisode(snap.meta.id, {
+      ...ep,
+      stagedRoll: {
+        id: 'roll_yze_1',
+        system: 'hero_world_yze',
+        reason: 'Derrubar o Sentinela',
+        attribute: 'Força',
+        dice: [
+          { id: 'b0', kind: 'base', value: 1, locked: true },
+          { id: 'b1', kind: 'base', value: 6, locked: true },
+          { id: 'p0', kind: 'power', value: 1, locked: true },
+          { id: 'p1', kind: 'power', value: 6, locked: true },
+          { id: 's0', kind: 'skill', value: 6, locked: true },
+        ],
+        successes: 3,
+        baseBanes: 1,
+        powerBanes: 1,
+        pushed: true,
+        canPush: false,
+        timestamp: new Date().toISOString(),
+      },
+    });
+
+    // Absorb Push complications with 1 Heroic Point -> restores Força 2->3, Stress 2->1, heroPoints 3->2
+    const absorbed = await session.negatePushBanes(snap.meta.id, 'roll_yze_1');
+    expect(absorbed.banesNegated).toBe(true);
+    expect(formatRollResultText(absorbed)).toContain('Complicações do Push absorvidas com Ponto Heroico');
+    let pAfter = await store.getPlayer(snap.meta.id);
+    if (pAfter.system !== 'hero_world_yze') throw new Error('expected yze');
+    expect(pAfter.heroPoints).toBe(2);
+    expect(pAfter.attributes['Força'].current).toBe(3);
+    expect(pAfter.stress).toBe(1);
+
+    // Apply up to 2 Stunts (3 successes -> 2 stunts max), including Recuperar Fôlego (-1 Stress)
+    const withStunts = await session.applySelectedStunts(snap.meta.id, 'roll_yze_1', [
+      'Dano / Impacto Extra',
+      'Recuperar Fôlego (-1 Stress)',
+      'Derrubar ou Desarmar', // 3rd should be capped at 2
+    ]);
+    expect(withStunts.system).toBe('hero_world_yze');
+    if (withStunts.system === 'hero_world_yze') {
+      expect(withStunts.selectedStunts).toEqual(['Dano / Impacto Extra', 'Recuperar Fôlego (-1 Stress)']);
+    }
+    expect(formatRollResultText(withStunts)).toContain('Stunts escolhidos: Dano / Impacto Extra, Recuperar Fôlego (-1 Stress)');
+    pAfter = await store.getPlayer(snap.meta.id);
+    if (pAfter.system !== 'hero_world_yze') throw new Error('expected yze');
+    expect(pAfter.stress).toBe(0);
+  });
+
+  it('evaluates and spends XP by ruleSystem progressionMode tag (yze_questions vs dnd_xp) idempotently', async () => {
+    // 1. Tag resolution works by explicit progressionMode tag or baseEngine fallback (never brittle name matching)
+    expect(resolveProgressionMode({ baseEngine: 'yze_pool' })).toBe('yze_questions');
+    expect(resolveProgressionMode({ baseEngine: 'd20_lite' })).toBe('dnd_xp');
+    expect(resolveProgressionMode({ baseEngine: 'yze_pool', progressionMode: 'dnd_xp' })).toBe('dnd_xp');
+
+    // 2. Hero World YZE campaign: evaluate completed episode with 5 questions & spend 5 XP on skill + power
+    const yzeSnap = await store.createCampaign({
+      name: 'XP YZE Campaign',
+      system: 'hero_world_yze',
+      playerName: 'Pulse',
+    });
+    await orchestrator.planNewSeason(yzeSnap.meta.id, {
+      premise: 'Teste de XP YZE',
+      plotSeeds: [],
+      activate: true,
+    });
+    const ep1 = await store.getEpisode(yzeSnap.meta.id, 'season_01', 'arc_01', 'ep_01');
+    await store.saveEpisode(yzeSnap.meta.id, { ...ep1, status: 'completed' });
+    await store.saveEpisodeSummary(
+      yzeSnap.meta.id,
+      'season_01',
+      'arc_01',
+      'ep_01',
+      'Pulse enfrentou combate contra o constructo, protegeu aliados, descobriu a infiltração e teve sucesso extraordinário a 550 BPM sobrevivendo à explosão.'
+    );
+
+    const eval1 = await orchestrator.evaluateCampaignXp(yzeSnap.meta.id, { scope: 'pending_completed' });
+    expect(eval1.mode).toBe('yze_questions');
+    expect(eval1.awardedTotal).toBe(5);
+    expect(eval1.entries).toHaveLength(1);
+    expect(eval1.player.xp).toBe(5);
+    expect(eval1.player.totalXpEarned).toBe(5);
+
+    // Re-evaluating the same completed episode must be idempotent (0 duplicate XP)
+    const evalDup = await orchestrator.evaluateCampaignXp(yzeSnap.meta.id, { scope: 'pending_completed' });
+    expect(evalDup.awardedTotal).toBe(0);
+    expect(evalDup.entries).toHaveLength(0);
+
+    // Spend 5 XP to raise a skill (+1)
+    const yzeSys = await store.getRuleSystem(yzeSnap.meta.ruleSystemId);
+    const { player: upgradedYze, entry: spendEntry } = spendPlayerXp(eval1.player, yzeSys, {
+      kind: 'skill',
+      key: 'Combate',
+    });
+    expect(upgradedYze.xp).toBe(0);
+    expect(upgradedYze.skills['Combate']).toBe((eval1.player.skills['Combate'] ?? 0) + 1);
+    expect(spendEntry.amount).toBe(-5);
+
+    // Spending again with 0 XP must throw
+    expect(() => spendPlayerXp(upgradedYze, yzeSys, { kind: 'skill', key: 'Combate' })).toThrow(/insuficiente/i);
+
+    // 3. LiteDnD campaign: evaluates numeric episode XP and supports level-up at 300 XP threshold
+    const dndSnap = await store.createCampaign({
+      name: 'XP DnD Campaign',
+      system: 'lite_dnd',
+      playerName: 'Valen',
+    });
+    await orchestrator.planNewSeason(dndSnap.meta.id, {
+      premise: 'Masmorra Sombria',
+      plotSeeds: [],
+      activate: true,
+    });
+    const dndEp1 = await store.getEpisode(dndSnap.meta.id, 'season_01', 'arc_01', 'ep_01');
+    await store.saveEpisode(dndSnap.meta.id, { ...dndEp1, status: 'completed' });
+    await store.saveEpisodeSummary(
+      dndSnap.meta.id,
+      'season_01',
+      'arc_01',
+      'ep_01',
+      'Valen enfrentou combate contra o chefe orc, protegeu os aldeões, descobriu a passagem secreta e teve sucesso extraordinário salvando o vilarejo.'
+    );
+    const dndEval = await orchestrator.evaluateCampaignXp(dndSnap.meta.id, { scope: 'pending_completed' });
+    expect(dndEval.mode).toBe('dnd_xp');
+    expect(dndEval.awardedTotal).toBeGreaterThanOrEqual(300);
+    expect(dndEval.player.xp).toBe(dndEval.awardedTotal);
+
+    const dndSys = await store.getRuleSystem(dndSnap.meta.ruleSystemId);
+    const { player: leveledUp } = spendPlayerXp(dndEval.player, dndSys, { kind: 'level_up' });
+    expect(leveledUp.system).toBe('lite_dnd');
+    if (leveledUp.system === 'lite_dnd') {
+      expect(leveledUp.level).toBe(2);
+      expect(leveledUp.hp.max).toBeGreaterThan(dndEval.player.system === 'lite_dnd' ? dndEval.player.hp.max : 0);
+    }
+  });
+
+  it('scales YZE XP costs progressively above level 4 and injects asymmetric NPC stats & combat tracker into Context Pack', async () => {
+    // 1. Progressive XP costs (+5 per level above Sobre-Humano Básico 4)
+    expect(getYzeAttributeUpgradeCost(3)).toBe(5);  // 3 -> 4
+    expect(getYzeAttributeUpgradeCost(4)).toBe(10); // 4 -> 5
+    expect(getYzeAttributeUpgradeCost(5)).toBe(15); // 5 -> 6
+    expect(getYzeAttributeUpgradeCost(6)).toBe(20); // 6 -> 7
+    expect(getYzeAttributeUpgradeCost(8)).toBe(30); // 8 -> 9
+    expect(getYzeAttributeUpgradeCost(9)).toBe(35); // 9 -> 10
+    expect(getYzePowerUpgradeCost(3)).toBe(5);      // 3d6 -> 4d6
+    expect(getYzePowerUpgradeCost(4)).toBe(10);     // 4d6 -> 5d6
+    expect(getYzeSkillUpgradeCost(2)).toBe(5);      // 2 -> 3
+    expect(getYzeSkillUpgradeCost(3)).toBe(10);     // 3 -> 4
+    expect(getYzeSkillUpgradeCost(4)).toBe(15);     // 4 -> 5
+
+    // 2. Threat Level 1-10 + Constitution required successes (Juggernaut vs Professor X vs Capanga)
+    expect(computeRequiredSuccesses(2, 2)).toBe(1);   // Capanga
+    expect(computeRequiredSuccesses(8, 2)).toBe(3);   // Professor X (high threat, low physical CON)
+    expect(computeRequiredSuccesses(8, 8)).toBe(12);  // Juggernaut (tank)
+    expect(computeRequiredSuccesses(10, 10)).toBe(20);// Cósmico
+
+    // 3. Asymmetric NPC stats + live combat tracker appear in Narrator Context Pack
+    const snap = await store.createCampaign({
+      name: 'Juggernaut Combat Tracker Test',
+      system: 'hero_world_yze',
+      playerName: 'Pulse',
+    });
+    await orchestrator.planNewSeason(snap.meta.id, {
+      premise: 'Ataque do Fanático',
+      plotSeeds: [],
+      activate: true,
+    });
+    await store.saveCharacter(snap.meta.id, {
+      id: 'cain_marko_juggernaut',
+      name: 'Cain Marko (Juggernaut)',
+      role: 'Força Imparável',
+      tier: 'villain',
+      threatTier: 'boss',
+      threatLevel: 8,
+      stats: { Força: 8, Agilidade: 2, Mente: 2, Presença: 7, Constituição: 8 },
+      origin: 'user',
+      sourceUrl: '',
+      portraitUrl: '',
+      powersOrTraits: 'Imparável em movimento',
+      weaknesses: 'Vulnerável a ataques psíquicos se perder o capacete',
+      status: 'active',
+      subStatus: 'available',
+      subStatusNote: '',
+      currentLocationId: '',
+      appearance: 'Gigante blindado com capacete metálico',
+      personality: 'Brutal e confiante',
+      speechStyle: '',
+      exampleDialogue: '',
+      backstory: '',
+      actingSubtext: '',
+      goals: [],
+      secrets: [],
+      memories: [],
+      tags: ['vilao'],
+      updatedAt: new Date().toISOString(),
+    });
+
+    const ep = await store.getEpisode(snap.meta.id, 'season_01', 'arc_01', 'ep_01');
+    await store.saveEpisode(snap.meta.id, {
+      ...ep,
+      featuredCharacterIds: ['cain_marko_juggernaut'],
+      sceneMode: 'combat',
+      combatTrackers: [
+        {
+          id: 'cmb_jugg',
+          characterId: 'cain_marko_juggernaut',
+          name: 'Cain Marko (Juggernaut)',
+          threatLevel: 8,
+          constitution: 8,
+          currentSuccesses: 3,
+          requiredSuccesses: 12,
+          status: 'active',
+          notes: 'Capacete intacto · continua avançando',
+        },
+      ],
+    });
+
+    const pack = await orchestrator.getActiveContextPack(snap.meta.id);
+    expect(pack.contextText).toContain('Força 8 [Planetário / Colossal]');
+    expect(pack.contextText).toContain('Presença 7 [Terror Vivo / Majestade]');
+    expect(pack.contextText).toContain('Agilidade 2 [Humano Comum');
+    expect(pack.contextText).toContain('**3/12 sucessos**');
+    expect(pack.contextText).toContain('Capacete intacto');
+  });
+
+  it('parses valid and malformed Narrator <COMBAT_UPDATE> tags safely and enforces canonical NPC/Bestiary stats', () => {
+    // 1. Valid multi-tag output (SCENE_STATE + COMBAT_UPDATE + ROLL_REQUEST)
+    const cleanReply = [
+      'A parede explode quando o Fanático e um Sentinela invadem o pátio!',
+      '<SCENE_STATE>{"timeCategory":"dialogue","locationName":"Pátio","speakerId":"narrator"}</SCENE_STATE>',
+      '<COMBAT_UPDATE>{"targets":[{"name":"Juggernaut","threatLevel":4,"constitution":4,"addSuccesses":0,"notes":"Capacete intacto"},{"name":"Sentinela Mark III","notes":"Rastreando mutantes"}]}</COMBAT_UPDATE>',
+      '<ROLL_REQUEST>{"reason":"Desviar da investida","attribute":"Agilidade","skill":"Atletismo","modifier":-2}</ROLL_REQUEST>',
+    ].join('\n');
+
+    const parsed1 = parseNarratorDirectives(cleanReply, 'hero_world_yze');
+    expect(parsed1.prose).not.toContain('COMBAT_UPDATE');
+    expect(parsed1.prose).not.toContain('SCENE_STATE');
+    expect(parsed1.prose).not.toContain('ROLL_REQUEST');
+    expect(parsed1.rollRequest?.reason).toContain('Desviar');
+    expect(parsed1.combatUpdate?.targets).toHaveLength(2);
+
+    const mockSnap = {
+      characters: [
+        {
+          id: 'cain_marko_juggernaut',
+          name: 'Cain Marko (Juggernaut)',
+          threatLevel: 8,
+          stats: { Força: 8, Agilidade: 2, Mente: 2, Presença: 7, Constituição: 8 },
+        },
+      ] as any,
+      worldState: {
+        bestiary: [
+          {
+            id: 'sentinela_mark_iii',
+            name: 'Sentinela Mark III (Caçador de Mutantes)',
+            threatTier: 'elite',
+            constitution: 6,
+          },
+        ],
+      } as any,
+    };
+
+    // Server MUST override LLM's guessed tier=4 with Juggernaut's real T8/CON8 (12 successes!) and Sentinela's real T5/CON6 (7 successes!)
+    const trackers1 = applyCombatUpdateToTrackers(mockSnap, [], parsed1.combatUpdate!);
+    expect(trackers1).toHaveLength(2);
+    expect(trackers1[0].name).toBe('Cain Marko (Juggernaut)');
+    expect(trackers1[0].threatLevel).toBe(8);
+    expect(trackers1[0].constitution).toBe(8);
+    expect(trackers1[0].requiredSuccesses).toBe(12);
+    expect(trackers1[1].name).toContain('Sentinela Mark III');
+    expect(trackers1[1].threatLevel).toBe(5);
+    expect(trackers1[1].constitution).toBe(6);
+    expect(trackers1[1].requiredSuccesses).toBe(7);
+
+    // 2. Malformed LLM syntax: missing closing tag, smart quotes, trailing comma, bare array, alias fields ("delta", "con")
+    const sloppyReply = `Colossus acerta um gancho brutal no Fanático!\n<COMBAT_UPDATE>[{“name”:“Juggernaut”,“delta”:3,“notes”:“Recuou dois passos mas segue de pé”,},]`;
+    const parsed2 = parseNarratorDirectives(sloppyReply, 'hero_world_yze');
+    expect(parsed2.prose).toBe('Colossus acerta um gancho brutal no Fanático!');
+    expect(parsed2.combatUpdate?.targets[0].addSuccesses).toBe(3);
+
+    const trackers2 = applyCombatUpdateToTrackers(mockSnap, trackers1, parsed2.combatUpdate!);
+    expect(trackers2[0].currentSuccesses).toBe(3);
+    expect(trackers2[0].requiredSuccesses).toBe(12);
+    expect(trackers2[0].status).toBe('active'); // 3/12 still standing!
+    expect(trackers2[0].notes).toContain('segue de pé');
+
+    // 2b. Real-world gemma4-heretic typos observed in live test: missing closing quote on key (`"constitution:6`) & stuttered key (`"threatLevel_level"`)
+    const gemmaRealQuirk = `A sala se materializa.\n<COMBAT_UPDATE>{"targets":[{"name":"Sentinela Mark III","threatLevel_level":5,"constitution:6,"addSuccesses":0,"notes":"Materializando"},{"name":"Soldado de Choque Purificador","threatLevel":1,"constitution:2,"addSuccesses":0}]}</COMBAT_UPDATE>`;
+    const parsedGemma = parseNarratorDirectives(gemmaRealQuirk, 'hero_world_yze');
+    expect(parsedGemma.prose).toBe('A sala se materializa.');
+    expect(parsedGemma.combatUpdate?.targets).toHaveLength(2);
+    expect(parsedGemma.combatUpdate?.targets[0].threatLevel).toBe(5);
+    expect(parsedGemma.combatUpdate?.targets[0].constitution).toBe(6);
+    expect(parsedGemma.combatUpdate?.targets[1].constitution).toBe(2);
+
+    // 3. Garbage inside <COMBAT_UPDATE> must NOT crash or leak tags into prose
+    const brokenReply = `Cena tensa no corredor.\n<COMBAT_UPDATE>{not valid json at all !!!</COMBAT_UPDATE>`;
+    const parsed3 = parseNarratorDirectives(brokenReply, 'hero_world_yze');
+    expect(parsed3.prose).toBe('Cena tensa no corredor.');
+    expect(parsed3.combatUpdate).toBeNull();
+
+    // 4. Clear combat board when fight ends
+    const clearReply = `A simulação desliga.\n<COMBAT_UPDATE>{"clear":true}</COMBAT_UPDATE>`;
+    const parsed4 = parseNarratorDirectives(clearReply, 'hero_world_yze');
+    expect(applyCombatUpdateToTrackers(mockSnap, trackers2, parsed4.combatUpdate!)).toEqual([]);
   });
 });

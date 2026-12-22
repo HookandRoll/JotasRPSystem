@@ -34,9 +34,18 @@ export class RollSession {
       if (input.system !== meta.system) throw new Error('Sistema de rolagem incompatível.');
       if (input.requestId && episode.pendingRollRequest?.id !== input.requestId) throw new Error('O pedido mudou.');
       if (episode.stagedRoll) return episode.stagedRoll;
-      if (input.attribute) {
+      const heroPointsToSpend = input.system === 'hero_world_yze' ? (input.heroPointsSpent ?? 0) : 0;
+      if (input.attribute || heroPointsToSpend > 0) {
         const player = await this.store.getPlayer(id);
-        if (!Object.hasOwn(player.attributes, input.attribute)) throw new Error('Atributo inválido.');
+        if (input.attribute && !Object.hasOwn(player.attributes, input.attribute)) throw new Error('Atributo inválido.');
+        if (heroPointsToSpend > 0) {
+          if (player.system !== 'hero_world_yze') throw new Error('Pontos Heroicos disponíveis apenas em Year Zero Engine.');
+          if (player.heroPoints < heroPointsToSpend) {
+            throw new Error(`Pontos Heroicos insuficientes (saldo: ${player.heroPoints}).`);
+          }
+          player.heroPoints -= heroPointsToSpend;
+          await this.store.savePlayer(id, player);
+        }
       }
       const result = input.system === 'lite_dnd' ? rollLiteDnD(input) : rollYze(input);
       await this.store.saveEpisode(id, { ...episode, stagedRoll: result });
@@ -64,6 +73,100 @@ export class RollSession {
       await this.store.saveEpisode(id, { ...episode, stagedRoll: pushed });
       await this.store.writeRecord(id, 'pushes', rollId, { result: pushed, applyTrauma });
       return pushed;
+    });
+  }
+
+  spendHeroPoint(id: string, rollId: string, count = 1) {
+    return this.store.transact(id, async () => {
+      const spend = Math.max(1, Math.min(5, Math.floor(count)));
+      const { episode, roll } = await this.pending(id, rollId);
+      if (roll.system !== 'hero_world_yze') {
+        throw new Error('Pontos Heroicos disponíveis apenas em Year Zero Engine.');
+      }
+      const player = await this.store.getPlayer(id);
+      if (player.system !== 'hero_world_yze') throw new Error('Ficha incompatível.');
+      if (player.heroPoints < spend) {
+        throw new Error(`Pontos Heroicos insuficientes (saldo: ${player.heroPoints}).`);
+      }
+      player.heroPoints -= spend;
+      await this.store.savePlayer(id, player);
+      const updated: RollResult = {
+        ...roll,
+        heroicSuccesses: (roll.heroicSuccesses ?? 0) + spend,
+        successes: roll.successes + spend,
+        timestamp: new Date().toISOString(),
+      };
+      await this.store.saveEpisode(id, { ...episode, stagedRoll: updated });
+      return updated;
+    });
+  }
+
+  negatePushBanes(id: string, rollId: string) {
+    return this.store.transact(id, async () => {
+      const { episode, roll } = await this.pending(id, rollId);
+      if (roll.system !== 'hero_world_yze') {
+        throw new Error('Absorção heroica disponível apenas em Year Zero Engine.');
+      }
+      if (!roll.pushed || (roll.baseBanes === 0 && roll.powerBanes === 0)) {
+        throw new Error('Esta rolagem não possui complicações de Push para absorver.');
+      }
+      if (roll.banesNegated) return roll;
+
+      const player = await this.store.getPlayer(id);
+      if (player.system !== 'hero_world_yze') throw new Error('Ficha incompatível.');
+      if (player.heroPoints < 1) {
+        throw new Error('Pontos Heroicos insuficientes para absorver as complicações.');
+      }
+      player.heroPoints -= 1;
+
+      // If trauma/stress was applied during push, reverse it cleanly on the player sheet
+      const pushRecord = await this.store.readRecord<{ applyTrauma?: boolean }>(id, 'pushes', rollId);
+      if (pushRecord?.applyTrauma) {
+        if (roll.attribute && roll.baseBanes > 0) {
+          const attr = player.attributes[roll.attribute];
+          if (attr) {
+            attr.current = Math.min(attr.max, attr.current + roll.baseBanes);
+          }
+        }
+        if (roll.powerBanes > 0) {
+          player.stress = Math.max(0, player.stress - roll.powerBanes);
+        }
+      }
+      await this.store.savePlayer(id, player);
+
+      const updated: RollResult = {
+        ...roll,
+        banesNegated: true,
+        timestamp: new Date().toISOString(),
+      };
+      await this.store.saveEpisode(id, { ...episode, stagedRoll: updated });
+      return updated;
+    });
+  }
+
+  applySelectedStunts(id: string, rollId: string, selectedStunts: string[]) {
+    return this.store.transact(id, async () => {
+      const { episode, roll } = await this.pending(id, rollId);
+      if (roll.system !== 'hero_world_yze') return roll;
+      const maxStunts = Math.max(0, roll.successes - 1);
+      const cleaned = selectedStunts.map((s) => s.trim()).filter(Boolean).slice(0, maxStunts);
+      if (cleaned.length === 0) return roll;
+
+      // Apply mechanical Stress recovery if player chose "Recuperar Fôlego (-1 Stress)"
+      const prevBreathCount = (roll.selectedStunts ?? []).filter((s) => s.includes('-1 Stress')).length;
+      const nextBreathCount = cleaned.filter((s) => s.includes('-1 Stress')).length;
+      const deltaRelief = nextBreathCount - prevBreathCount;
+      if (deltaRelief > 0) {
+        const player = await this.store.getPlayer(id);
+        if (player.system === 'hero_world_yze' && player.stress > 0) {
+          player.stress = Math.max(0, player.stress - deltaRelief);
+          await this.store.savePlayer(id, player);
+        }
+      }
+
+      const updated: RollResult = { ...roll, selectedStunts: cleaned };
+      await this.store.saveEpisode(id, { ...episode, stagedRoll: updated });
+      return updated;
     });
   }
 

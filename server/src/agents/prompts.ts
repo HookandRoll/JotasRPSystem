@@ -179,6 +179,7 @@ export function buildNarratorSystemPrompt(
           `SISTEMA: ${ruleSystem?.name ?? 'Hero World (Year Zero Engine)'}.`,
           `- Testes usam pool de d6: Atributo (${attrList}) + Perícia + ${ruleSystem?.powerDiceLabel ?? 'Poder/Equipamento'}.`,
           `- 6 conta como sucesso; ${ruleSystem?.pushRollRuleNote ?? 'se o jogador decidir fazer Push Roll (decisão exclusiva dele!), 1s nos dados Base ou Poder geram desgaste/complicações.'}`,
+          `- Pontos Heroicos: o jogador pode gastar Pontos Heroicos no Dice Roller para garantir sucessos automáticos (+1 sucesso por ponto) em momentos decisivos — valorize narrativamente o feito heroico quando isso aparecer no resultado da rolagem.`,
           ruleSystem?.promptGuidance ? `- Diretriz do Sistema: ${ruleSystem.promptGuidance}` : '',
         ]
           .filter(Boolean)
@@ -263,6 +264,13 @@ export function buildNarratorSystemPrompt(
     `- "sleep" → +420 min (dormir / pernoitar)`,
     `- Preencha speakerId e speakerName com o NPC que está falando com o protagonista na cena (ou "narrator" / "Narrator" se for narração pura).`,
     `- Em "locationName", informe o nome da sala/sub-local específico quando o protagonista entrar ou estiver num cômodo da planta (ex: "Jardim de Inverno", "Garagem e Oficina", "Quarto de Hóspedes de Juliano") para o sistema atualizar automaticamente o ambiente ativo.`,
+    ``,
+    `=== PROTOCOLO DE PLACAR DE COMBATE (OPCIONAL — APENAS QUANDO HOUVER LUTA/TREINO/SIMULAÇÃO) ===`,
+    `- Em cenas normais de conversa sem inimigos ativos, NÃO emita <COMBAT_UPDATE>.`,
+    `- Quando começar um combate, treino de luta ou simulação hostil (ou entrar reforço / aliado acertar um golpe confirmado / luta terminar), adicione uma única tag silenciosa no final (junto a <SCENE_STATE>):`,
+    `<COMBAT_UPDATE>{"targets":[{"name":"Sentinela Mark III","threatLevel":5,"constitution":6,"addSuccesses":0,"notes":"Blindagem intacta"}]}</COMBAT_UPDATE>`,
+    `- Use o nome exato do NPC ou do Bestiário listado no contexto quando existir (o servidor calcula automaticamente o total de sucessos necessários pelo Threat Tier + Constituição).`,
+    `- Deixe "addSuccesses": 0 quando o inimigo acabou de entrar em cena; use "addSuccesses": 1..3 APENAS para dano já confirmado (ex.: após uma rolagem confirmada ou acerto forte de aliado). Para encerrar e limpar o placar quando a luta acabar, use <COMBAT_UPDATE>{"clear":true}</COMBAT_UPDATE>.`,
     ``,
     `=== PROTOCOLO DO DICE ROLLER INTEGRADO ===`,
     rulesText,

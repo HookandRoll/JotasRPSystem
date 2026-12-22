@@ -210,6 +210,22 @@ function parseJsonCharacterObject(obj: Record<string, unknown>): (Partial<Charac
       : ['importado'];
 
   const threatTier = normalizeThreatTier(dataObj.threatTier ?? dataObj.threat ?? dataObj.threatLevel);
+  const rawThreatLvl = Number(dataObj.threatLevel);
+  const threatLevel =
+    Number.isFinite(rawThreatLvl) && rawThreatLvl >= 1 && rawThreatLvl <= 10
+      ? Math.round(rawThreatLvl)
+      : undefined;
+  let stats: Record<string, number> | undefined;
+  if (typeof dataObj.stats === 'object' && dataObj.stats !== null && !Array.isArray(dataObj.stats)) {
+    const parsedStats: Record<string, number> = {};
+    for (const [k, v] of Object.entries(dataObj.stats as Record<string, unknown>)) {
+      const n = Number(v);
+      if (k.trim() && Number.isFinite(n)) {
+        parsedStats[k.trim()] = Math.max(1, Math.min(10, Math.round(n)));
+      }
+    }
+    if (Object.keys(parsedStats).length > 0) stats = parsedStats;
+  }
   const status = normalizeCharacterStatus(dataObj.status);
   const subStatus = normalizeCharacterSubStatus(dataObj.subStatus ?? dataObj.substatus);
   const subStatusNote = String(dataObj.subStatusNote ?? '').trim().slice(0, 300);
@@ -222,6 +238,8 @@ function parseJsonCharacterObject(obj: Record<string, unknown>): (Partial<Charac
     role: String(dataObj.role ?? 'Importado (Template)').trim(),
     tier: normalizeTier(dataObj.tier),
     ...(threatTier ? { threatTier } : {}),
+    ...(threatLevel ? { threatLevel } : {}),
+    ...(stats ? { stats } : {}),
     ...(status ? { status } : {}),
     ...(subStatus ? { subStatus } : {}),
     ...(subStatusNote ? { subStatusNote } : {}),
@@ -490,11 +508,24 @@ function parseJsonBestiaryObject(obj: Record<string, unknown>): BestiaryEntry | 
       ? clampInt(yzeHintRaw, -5, 3, 0)
       : undefined;
 
+  const rawThreatLvl = Number(obj.threatLevel);
+  const threatLevel =
+    Number.isFinite(rawThreatLvl) && rawThreatLvl >= 1 && rawThreatLvl <= 10
+      ? Math.round(rawThreatLvl)
+      : undefined;
+  const rawCon = Number(obj.constitution);
+  const constitution =
+    Number.isFinite(rawCon) && rawCon >= 1 && rawCon <= 10
+      ? Math.round(rawCon)
+      : undefined;
+
   return {
     id: slugifyId(typeof obj.id === 'string' && obj.id.trim() ? obj.id : name, 'mook'),
     name: name.slice(0, 140),
     factionId: rawFaction ? slugifyId(rawFaction, 'fac') : '',
     threatTier: normalizeThreatTier(obj.threatTier ?? obj.threat ?? obj.tier) ?? 'minion',
+    ...(threatLevel ? { threatLevel } : {}),
+    ...(constitution ? { constitution } : {}),
     role: String(obj.role ?? 'Capanga / Tropa').trim().slice(0, 120) || 'Capanga / Tropa',
     description: String(obj.description ?? obj.appearance ?? '').trim().slice(0, 600),
     equipmentOrPowers: String(obj.equipmentOrPowers ?? obj.powersOrTraits ?? obj.equipment ?? '').trim().slice(0, 600),

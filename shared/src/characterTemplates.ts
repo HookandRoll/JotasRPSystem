@@ -21,6 +21,14 @@ export const CHARACTER_BATCH_JSON_TEMPLATE = {
       role: 'Batedor / Combatente dos X-Men',
       tier: 'neutral',
       threatTier: 'elite',
+      threatLevel: 5,
+      stats: {
+        Força: 4,
+        Agilidade: 4,
+        Mente: 3,
+        Presença: 5,
+        Constituição: 6,
+      },
       status: 'active',
       subStatus: 'available',
       subStatusNote: 'De prontidão na mansão, desconfiado de visitantes novos',
@@ -150,7 +158,7 @@ export const CHARACTER_AI_PROMPT_TEMPLATE = `Preencha o template JSON abaixo par
 REGRAS:
 - Responda APENAS com um JSON válido exatamente nesse formato (sem texto antes ou depois).
 - "tier" deve ser um destes: "villain", "secondary", "tertiary", "ally" ou "neutral".
-- "threatTier" deve ser um destes: "civilian" (Tier 0), "minion" (Tier 1), "trained" (Tier 2), "elite" (Tier 3), "boss" (Tier 4) ou "omega" (Tier 5) — isso calibra a dificuldade real nos dados (YZE / d20).
+- "threatTier" (legado): "civilian", "minion", "trained", "elite", "boss" ou "omega". Opcionalmente use também "threatLevel" (1 a 10) e "stats" ({ "Força": 1..10, "Agilidade": 1..10, "Mente": 1..10, "Presença": 1..10, "Constituição": 1..10 }) para personagens assimétricos (ex.: Juggernaut com Força 8 / Constituição 8 / Agilidade 2 / Mente 2 / Presença 7).
 - "status" deve ser: "active", "injured", "missing", "dead" ou "retired".
 - "subStatus" deve ser: "available", "training", "on_mission", "recovering", "captured", "in_hiding", "busy", "unconscious" ou "patrolling" (use "subStatusNote" para detalhar a situação momentânea sem alterar "appearance").
 - "currentLocationId" (opcional): slug do local inicial em snake_case (ex.: "mansao_xmen").

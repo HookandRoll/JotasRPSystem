@@ -29,11 +29,20 @@ import {
   CHARACTER_SUBSTATUS_LABELS,
   clampAttachment,
   computeRelationProfile,
+  computeRequiredSuccesses,
+  getAttributeScaleLabel,
+  getNextDnDLevelThreshold,
+  getYzeAttributeUpgradeCost,
+  getYzePowerUpgradeCost,
+  getYzeSkillUpgradeCost,
   liteDnDModifier,
   LOCATION_ACCESS_LABELS,
   LOCATION_CATEGORY_LABELS,
   LOCATION_SCOPE_LABELS,
   LOCATION_STATUS_LABELS,
+  resolveProgressionMode,
+  resolveThreatLevel,
+  THREAT_LEVEL_META,
   type CharacterStatus,
   type CharacterSubStatus,
   type CharacterTier,
@@ -60,6 +69,73 @@ export function WorldVaultView({ snapshot, onRefresh }: WorldVaultViewProps) {
   const [playerDraft, setPlayerDraft] = useState<PlayerSheet>(snapshot.player);
   const [savingPlayer, setSavingPlayer] = useState(false);
   const [savedFlag, setSavedFlag] = useState(false);
+
+  // XP evaluation & spending state
+  const [xpBusy, setXpBusy] = useState(false);
+  const [xpFeedback, setXpFeedback] = useState<string | null>(null);
+  const [xpError, setXpError] = useState<string | null>(null);
+  const [xpSkillKey, setXpSkillKey] = useState<string>('');
+  const [xpPowerId, setXpPowerId] = useState<string>('');
+  const [xpAttrKey, setXpAttrKey] = useState<string>('');
+
+  const progressionMode = resolveProgressionMode(snapshot.ruleSystem);
+  const completedUnscoredCount = snapshot.seasons.reduce((acc, s) => {
+    const scored = new Set(
+      (playerDraft.xpHistory ?? [])
+        .filter((h) => h.episodeId && h.mode !== 'spend')
+        .map((h) => `${h.seasonId ?? ''}::${h.arcId ?? ''}::${h.episodeId}`)
+    );
+    for (const a of s.arcs) {
+      for (const ep of a.episodes) {
+        if (ep.status === 'completed' && !scored.has(`${s.season.id}::${a.arc.id}::${ep.id}`)) {
+          acc += 1;
+        }
+      }
+    }
+    return acc;
+  }, 0);
+
+  async function handleEvaluateXp() {
+    setXpBusy(true);
+    setXpError(null);
+    setXpFeedback(null);
+    try {
+      const res = await api.evaluateXp(snapshot.meta.id, { scope: 'pending_completed' });
+      setPlayerDraft(res.player);
+      await onRefresh();
+      setXpFeedback(
+        res.entries.length > 0
+          ? `+${res.awardedTotal} XP calculados em ${res.entries.length} episódio(s) concluído(s)!`
+          : 'Todos os episódios concluídos já tiveram seu XP calculado.'
+      );
+    } catch (err) {
+      setXpError(err instanceof Error ? err.message : 'Erro ao calcular XP');
+    } finally {
+      setXpBusy(false);
+    }
+  }
+
+  async function handleSpendXp(
+    action:
+      | { kind: 'skill'; key: string }
+      | { kind: 'power'; powerId: string }
+      | { kind: 'attribute_max'; key: string }
+      | { kind: 'level_up' }
+  ) {
+    setXpBusy(true);
+    setXpError(null);
+    setXpFeedback(null);
+    try {
+      const res = await api.spendXp(snapshot.meta.id, action);
+      setPlayerDraft(res.player);
+      await onRefresh();
+      setXpFeedback(res.entry.title);
+    } catch (err) {
+      setXpError(err instanceof Error ? err.message : 'Erro ao evoluir personagem');
+    } finally {
+      setXpBusy(false);
+    }
+  }
 
   // Quick add NPC
   const [newNpcName, setNewNpcName] = useState('');
@@ -732,6 +808,19 @@ export function WorldVaultView({ snapshot, onRefresh }: WorldVaultViewProps) {
                         className="mt-1 w-20 rounded border border-slate-700 bg-[#141926] px-2 py-1 text-sm font-mono text-indigo-300"
                       />
                     </div>
+                    <div className="rounded-xl border border-emerald-500/30 bg-[#0b0f18] p-3">
+                      <label className="text-[11px] text-emerald-300">XP (Recurso)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={playerDraft.xp ?? 0}
+                        onChange={(e) => {
+                          const v = Math.max(0, Number(e.target.value) || 0);
+                          setPlayerDraft({ ...playerDraft, xp: v, totalXpEarned: Math.max(playerDraft.totalXpEarned ?? 0, v) });
+                        }}
+                        className="mt-1 w-24 rounded border border-slate-700 bg-[#141926] px-2 py-1 text-sm font-mono text-emerald-300"
+                      />
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-3 gap-3 sm:grid-cols-6">
@@ -812,7 +901,7 @@ export function WorldVaultView({ snapshot, onRefresh }: WorldVaultViewProps) {
                     ))}
                   </div>
 
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-3 gap-3">
                     <div className="rounded-xl border border-slate-800 bg-[#0b0f18] p-3">
                       <label className="text-xs text-cyan-300">Pontos Heroicos</label>
                       <input
@@ -826,7 +915,7 @@ export function WorldVaultView({ snapshot, onRefresh }: WorldVaultViewProps) {
                       />
                     </div>
                     <div className="rounded-xl border border-slate-800 bg-[#0b0f18] p-3">
-                      <label className="text-xs text-rose-300">Stress / Desgaste de Poder</label>
+                      <label className="text-xs text-rose-300">Stress / Desgaste</label>
                       <input
                         type="number"
                         min={0}
@@ -835,6 +924,18 @@ export function WorldVaultView({ snapshot, onRefresh }: WorldVaultViewProps) {
                           setPlayerDraft({ ...playerDraft, stress: Math.max(0, Number(e.target.value) || 0) })
                         }
                         className="mt-1 w-20 rounded border border-slate-700 bg-[#141926] px-2 py-1 font-mono text-sm text-slate-100"
+                      />
+                    </div>
+                    <div className="rounded-xl border border-emerald-500/30 bg-[#0b0f18] p-3">
+                      <label className="text-xs text-emerald-300">XP (Recurso)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={playerDraft.xp ?? 0}
+                        onChange={(e) =>
+                          setPlayerDraft({ ...playerDraft, xp: Math.max(0, Number(e.target.value) || 0) })
+                        }
+                        className="mt-1 w-20 rounded border border-slate-700 bg-[#141926] px-2 py-1 font-mono text-sm text-emerald-300"
                       />
                     </div>
                   </div>
@@ -916,6 +1017,225 @@ export function WorldVaultView({ snapshot, onRefresh }: WorldVaultViewProps) {
                   </div>
                 </>
               )}
+
+              {/* XP & Progression Panel (Tag-based: yze_questions vs dnd_xp) */}
+              <div className="space-y-3 rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <Sparkles className="h-4 w-4 text-emerald-400" />
+                      <h3 className="text-sm font-bold text-emerald-200">XP &amp; Evolução do Personagem</h3>
+                      <span className="rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+                        Tag: {progressionMode === 'yze_questions' ? 'yze_questions (5 Perguntas)' : 'dnd_xp (XP & Níveis)'}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-slate-400">
+                      Disponível: <strong className="font-mono text-emerald-300">{playerDraft.xp ?? 0} XP</strong>
+                      {' · '}Total acumulado na campanha:{' '}
+                      <strong className="font-mono text-slate-200">{playerDraft.totalXpEarned ?? 0} XP</strong>
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={xpBusy}
+                    onClick={handleEvaluateXp}
+                    className="flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-50"
+                  >
+                    {xpBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                    {completedUnscoredCount > 0
+                      ? `Calcular XP (${completedUnscoredCount} ep. pendente${completedUnscoredCount > 1 ? 's' : ''})`
+                      : 'Calcular XP de Episódios'}
+                  </button>
+                </div>
+
+                {xpFeedback && (
+                  <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+                    {xpFeedback}
+                  </div>
+                )}
+                {xpError && (
+                  <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                    {xpError}
+                  </div>
+                )}
+
+                {/* Year Zero Engine Progressive XP Spend Controls */}
+                {playerDraft.system === 'hero_world_yze' && (() => {
+                  const selectedSkillVal = xpSkillKey ? (playerDraft.skills[xpSkillKey] ?? 0) : 0;
+                  const skillCost = xpSkillKey ? getYzeSkillUpgradeCost(selectedSkillVal) : 5;
+                  const selectedPower = playerDraft.powers.find((p) => p.id === xpPowerId);
+                  const powerCost = selectedPower ? getYzePowerUpgradeCost(selectedPower.dice) : 5;
+                  const selectedAttr = xpAttrKey ? playerDraft.attributes[xpAttrKey] : undefined;
+                  const attrCost = selectedAttr ? getYzeAttributeUpgradeCost(selectedAttr.max) : 5;
+                  return (
+                    <div className="space-y-2">
+                      <p className="text-[11px] text-slate-400">
+                        Custo progressivo: <strong className="text-emerald-300">5 XP</strong> até nível 4 (Sobre-humano Básico) em Atributos/Poderes (e até 3 em Perícias), depois <strong className="text-amber-300">+5 XP por nível</strong>.
+                      </p>
+                      <div className="grid gap-2.5 md:grid-cols-3">
+                        <div className="rounded-xl border border-slate-800 bg-[#0b0f18] p-3 space-y-2">
+                          <div className="text-[11px] font-semibold text-cyan-300">
+                            +1 Perícia ({xpSkillKey ? `${skillCost} XP` : '5–15 XP'})
+                          </div>
+                          <select
+                            value={xpSkillKey}
+                            onChange={(e) => setXpSkillKey(e.target.value)}
+                            className="w-full rounded-lg border border-slate-700 bg-[#141926] px-2 py-1 text-xs text-slate-100"
+                          >
+                            <option value="">Escolher perícia...</option>
+                            {Object.entries(playerDraft.skills)
+                              .filter(([, v]) => v < 5)
+                              .map(([k, v]) => (
+                                <option key={k} value={k}>
+                                  {k} ({v} → {v + 1} · {getYzeSkillUpgradeCost(v)} XP)
+                                </option>
+                              ))}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={xpBusy || !xpSkillKey || (playerDraft.xp ?? 0) < skillCost}
+                            onClick={() => handleSpendXp({ kind: 'skill', key: xpSkillKey })}
+                            className="w-full rounded-lg bg-cyan-600/80 px-2.5 py-1 text-xs font-semibold text-white hover:bg-cyan-500 disabled:opacity-40"
+                          >
+                            Evoluir Perícia (-{skillCost} XP)
+                          </button>
+                        </div>
+
+                        <div className="rounded-xl border border-slate-800 bg-[#0b0f18] p-3 space-y-2">
+                          <div className="text-[11px] font-semibold text-violet-300">
+                            +1d6 Poder ({selectedPower ? `${powerCost} XP` : '5+ XP'})
+                          </div>
+                          <select
+                            value={xpPowerId}
+                            onChange={(e) => setXpPowerId(e.target.value)}
+                            className="w-full rounded-lg border border-slate-700 bg-[#141926] px-2 py-1 text-xs text-slate-100"
+                          >
+                            <option value="">Escolher poder...</option>
+                            {playerDraft.powers
+                              .filter((p) => p.dice < 10)
+                              .map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.name} ({p.dice}d6 → {p.dice + 1}d6 · {getYzePowerUpgradeCost(p.dice)} XP)
+                                </option>
+                              ))}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={xpBusy || !xpPowerId || (playerDraft.xp ?? 0) < powerCost}
+                            onClick={() => handleSpendXp({ kind: 'power', powerId: xpPowerId })}
+                            className="w-full rounded-lg bg-violet-600/80 px-2.5 py-1 text-xs font-semibold text-white hover:bg-violet-500 disabled:opacity-40"
+                          >
+                            Evoluir Poder (-{powerCost} XP)
+                          </button>
+                        </div>
+
+                        <div className="rounded-xl border border-slate-800 bg-[#0b0f18] p-3 space-y-2">
+                          <div className="text-[11px] font-semibold text-amber-300">
+                            +1 Atributo Máx ({selectedAttr ? `${attrCost} XP` : '5–35 XP'})
+                          </div>
+                          <select
+                            value={xpAttrKey}
+                            onChange={(e) => setXpAttrKey(e.target.value)}
+                            className="w-full rounded-lg border border-slate-700 bg-[#141926] px-2 py-1 text-xs text-slate-100"
+                          >
+                            <option value="">Escolher atributo...</option>
+                            {Object.entries(playerDraft.attributes).map(([k, a]) => (
+                              <option key={k} value={k}>
+                                {k} (máx {a.max} → {a.max + 1} · {getYzeAttributeUpgradeCost(a.max)} XP)
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={xpBusy || !xpAttrKey || (playerDraft.xp ?? 0) < attrCost}
+                            onClick={() => handleSpendXp({ kind: 'attribute_max', key: xpAttrKey })}
+                            className="w-full rounded-lg bg-amber-600/80 px-2.5 py-1 text-xs font-semibold text-white hover:bg-amber-500 disabled:opacity-40"
+                          >
+                            Evoluir Atributo (-{attrCost} XP)
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* LiteDnD Level-Up Progress Bar */}
+                {playerDraft.system === 'lite_dnd' && (() => {
+                  const nextThreshold = getNextDnDLevelThreshold(playerDraft.level);
+                  const currentProgress = Math.max(playerDraft.totalXpEarned ?? 0, playerDraft.xp ?? 0);
+                  const pct = nextThreshold ? Math.min(100, Math.round((currentProgress / nextThreshold) * 100)) : 100;
+                  const canLevelUp = nextThreshold !== null && currentProgress >= nextThreshold;
+                  return (
+                    <div className="rounded-xl border border-slate-800 bg-[#0b0f18] p-3 space-y-2">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="text-slate-300">
+                          {nextThreshold
+                            ? `Progresso para Nível ${playerDraft.level + 1}: ${currentProgress} / ${nextThreshold} XP`
+                            : 'Nível Máximo (20) atingido!'}
+                        </span>
+                        <span className="font-mono text-emerald-300">{pct}%</span>
+                      </div>
+                      <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                        <div
+                          className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-emerald-400 transition-all"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                      {nextThreshold && (
+                        <button
+                          type="button"
+                          disabled={xpBusy || !canLevelUp}
+                          onClick={() => handleSpendXp({ kind: 'level_up' })}
+                          className="w-full rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
+                        >
+                          {canLevelUp
+                            ? `Subir para Nível ${playerDraft.level + 1} (+PV e Proficiência)`
+                            : `Faltam ${Math.max(0, nextThreshold - currentProgress)} XP para Nível ${playerDraft.level + 1}`}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {/* Recent XP History */}
+                {(playerDraft.xpHistory ?? []).length > 0 && (
+                  <div className="space-y-1.5 pt-1">
+                    <div className="text-[11px] font-semibold text-slate-400">
+                      Histórico de XP ({(playerDraft.xpHistory ?? []).length})
+                    </div>
+                    <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
+                      {[...(playerDraft.xpHistory ?? [])].reverse().map((entry) => (
+                        <div
+                          key={entry.id}
+                          className="rounded-lg border border-slate-800 bg-[#0b0f18] px-3 py-2 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-slate-200">{entry.title}</span>
+                            <span
+                              className={`font-mono font-bold ${
+                                entry.amount > 0
+                                  ? 'text-emerald-400'
+                                  : entry.amount < 0
+                                    ? 'text-amber-300'
+                                    : 'text-indigo-300'
+                              }`}
+                            >
+                              {entry.amount > 0 ? `+${entry.amount} XP` : entry.amount < 0 ? `${entry.amount} XP` : 'LEVEL UP'}
+                            </span>
+                          </div>
+                          {entry.breakdown.length > 0 && (
+                            <ul className="mt-1 space-y-0.5 text-[11px] text-slate-400">
+                              {entry.breakdown.map((line, i) => (
+                                <li key={i}>• {line}</li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
 
               {/* Custom Extra Resources from RuleSystem */}
               {Object.keys(playerDraft.customResources ?? {}).length > 0 && (
@@ -1205,6 +1525,81 @@ export function WorldVaultView({ snapshot, onRefresh }: WorldVaultViewProps) {
                         className="w-full rounded-lg border border-slate-800 bg-[#0b0f18] px-2.5 py-1 text-[11px] text-slate-200 placeholder-slate-500 focus:border-cyan-500/50 focus:outline-none"
                       />
                     </div>
+                    {/* Threat Level (1-10) & Asymmetric Stats (1-10) */}
+                    {(() => {
+                      const tLvl = resolveThreatLevel(c) ?? 2;
+                      const attrKeys = snapshot.ruleSystem.attributes.map((a) => a.key);
+                      const conVal = c.stats
+                        ? Object.entries(c.stats).find(([k]) => k.toLowerCase().includes('const') || k.toLowerCase().includes('vigor'))?.[1]
+                        : undefined;
+                      const reqSucc = computeRequiredSuccesses(tLvl, conVal);
+                      return (
+                        <div className="rounded-lg border border-slate-800/90 bg-[#0b0f18] p-2 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-semibold text-rose-300">Threat Tier (1–10):</span>
+                              <select
+                                value={c.threatLevel ?? tLvl}
+                                onChange={(e) => {
+                                  const nextLvl = Number(e.target.value);
+                                  void api
+                                    .saveCharacter(snapshot.meta.id, { ...c, threatLevel: nextLvl })
+                                    .then(() => onRefresh());
+                                }}
+                                className="rounded border border-slate-700 bg-[#141926] px-1.5 py-0.5 text-[10px] font-semibold text-slate-200"
+                              >
+                                {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((lvl) => (
+                                  <option key={lvl} value={lvl}>
+                                    {THREAT_LEVEL_META[lvl].label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                            <span className="rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] text-rose-200">
+                              ~{reqSucc} sucesso{reqSucc > 1 ? 's' : ''} p/ derrubar
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {attrKeys.map((attrKey) => {
+                              const currentVal = c.stats?.[attrKey];
+                              return (
+                                <label
+                                  key={attrKey}
+                                  title={currentVal ? `${attrKey} ${currentVal}: ${getAttributeScaleLabel(attrKey, currentVal)}` : `Padrão balanceado (Tier ${tLvl})`}
+                                  className="flex items-center gap-1 rounded border border-slate-800 bg-[#121726] px-1.5 py-0.5 text-[10px] text-slate-300"
+                                >
+                                  <span>{attrKey.slice(0, 4)}</span>
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    max={10}
+                                    placeholder={String(tLvl)}
+                                    defaultValue={currentVal ?? ''}
+                                    onBlur={(e) => {
+                                      const raw = e.target.value.trim();
+                                      const nextStats = { ...(c.stats ?? {}) };
+                                      if (!raw) {
+                                        delete nextStats[attrKey];
+                                      } else {
+                                        const num = Math.max(1, Math.min(10, Math.round(Number(raw) || tLvl)));
+                                        nextStats[attrKey] = num;
+                                      }
+                                      void api
+                                        .saveCharacter(snapshot.meta.id, {
+                                          ...c,
+                                          stats: Object.keys(nextStats).length > 0 ? nextStats : undefined,
+                                        })
+                                        .then(() => onRefresh());
+                                    }}
+                                    className="w-8 rounded bg-[#0a0e17] px-1 text-center font-mono text-[10px] text-amber-300"
+                                  />
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()}
                     {c.appearance && (
                       <p className="text-xs text-slate-400">
                         <strong className="text-slate-300">Físico:</strong> {c.appearance}

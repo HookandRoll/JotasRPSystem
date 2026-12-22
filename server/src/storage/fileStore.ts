@@ -471,6 +471,7 @@ export class FileMemoryStore {
     const next = PlayerSheetSchema.parse({
       ...migrated, name: player.name, archetype: player.archetype, portraitUrl: player.portraitUrl,
       biography: player.biography, notes: player.notes, inventory: player.inventory, conditions: player.conditions,
+      xp: player.xp ?? 0, totalXpEarned: player.totalXpEarned ?? 0, xpHistory: player.xpHistory ?? [],
     });
     await this.writeRecord(campaignId, 'sheets', player.ruleSystemId, player);
     await this.writeRecord(campaignId, 'sheet_history', crypto.randomUUID(), player);

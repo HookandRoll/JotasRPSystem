@@ -17,6 +17,19 @@ export const PlayerDiaryEntrySchema = z.object({
 });
 export type PlayerDiaryEntry = z.infer<typeof PlayerDiaryEntrySchema>;
 
+export const XpAwardEntrySchema = z.object({
+  id: z.string().min(1),
+  seasonId: z.string().optional(),
+  arcId: z.string().optional(),
+  episodeId: z.string().optional(),
+  title: z.string().min(1),
+  amount: z.number().int(),
+  mode: z.enum(['yze_questions', 'dnd_xp', 'manual', 'spend']),
+  breakdown: z.array(z.string()).default([]),
+  createdAt: z.string(),
+});
+export type XpAwardEntry = z.infer<typeof XpAwardEntrySchema>;
+
 export const LiteDnDPlayerSheetSchema = z.object({
   system: z.literal('lite_dnd'),
   ruleSystemId: z.string().default('lite_dnd'),
@@ -25,6 +38,9 @@ export const LiteDnDPlayerSheetSchema = z.object({
   archetype: z.string().default('Guerreiro'),
   portraitUrl: z.string().default(''),
   level: z.number().int().min(1).default(1),
+  xp: z.number().int().min(0).default(0),
+  totalXpEarned: z.number().int().min(0).default(0),
+  xpHistory: z.array(XpAwardEntrySchema).default([]),
   hp: z.object({
     current: z.number().int(),
     max: z.number().int().min(1),
@@ -108,6 +124,9 @@ export const YzePlayerSheetSchema = z.object({
   powers: z.array(YzePowerSchema).default([]),
   heroPoints: z.number().int().min(0).default(3),
   stress: z.number().int().min(0).default(0),
+  xp: z.number().int().min(0).default(0),
+  totalXpEarned: z.number().int().min(0).default(0),
+  xpHistory: z.array(XpAwardEntrySchema).default([]),
   customResources: z
     .record(z.string(), z.object({ current: z.number().int(), max: z.number().int().min(1) }))
     .default({}),
@@ -182,9 +201,19 @@ export const LiteDnDRollResultSchema = z.object({
 });
 export type LiteDnDRollResult = z.infer<typeof LiteDnDRollResultSchema>;
 
+export const YZE_STUNT_OPTIONS = [
+  'Dano / Impacto Extra',
+  'Derrubar ou Desarmar',
+  'Agarrar / Imobilizar',
+  'Reposicionar / Cobertura',
+  'Vantagem (+1d6 próx. ação)',
+  'Informação / Detalhe Extra',
+  'Recuperar Fôlego (-1 Stress)',
+] as const;
+
 export const YzeDieSchema = z.object({
   id: z.string(),
-  kind: z.enum(['base', 'skill', 'power']),
+  kind: z.enum(['base', 'skill', 'power', 'stress']),
   value: z.number().int().min(1).max(6),
   locked: z.boolean().default(false),
 });
@@ -199,7 +228,10 @@ export const YzeRollInputSchema = z.object({
   baseDice: z.number().int().min(0).max(15),
   skillDice: z.number().int().min(0).max(15).default(0),
   powerDice: z.number().int().min(0).max(15).default(0),
+  stressDice: z.number().int().min(0).max(10).optional(),
+  helpDice: z.number().int().min(0).max(3).optional(),
   modifier: z.number().int().min(-10).max(10).default(0),
+  heroPointsSpent: z.number().int().min(0).max(5).optional(),
   requestId: z.string().optional(),
 });
 export type YzeRollInput = z.infer<typeof YzeRollInputSchema>;
@@ -213,8 +245,12 @@ export const YzeRollResultSchema = z.object({
   powerName: z.string().optional(),
   dice: z.array(YzeDieSchema),
   successes: z.number().int().min(0),
+  heroicSuccesses: z.number().int().min(0).optional(),
   baseBanes: z.number().int().min(0),
   powerBanes: z.number().int().min(0),
+  stressBanes: z.number().int().min(0).optional(),
+  banesNegated: z.boolean().optional(),
+  selectedStunts: z.array(z.string()).optional(),
   pushed: z.boolean(),
   canPush: z.boolean(),
   requestId: z.string().optional(),
@@ -264,6 +300,9 @@ export function createPlayerSheetFromRuleSystem(
       archetype: existing?.archetype || 'Espadachim',
       portraitUrl: existing?.portraitUrl ?? '',
       level: existing?.system === 'lite_dnd' ? existing.level : 1,
+      xp: existing?.xp ?? 0,
+      totalXpEarned: existing?.totalXpEarned ?? 0,
+      xpHistory: existing?.xpHistory ?? [],
       hp: existing?.system === 'lite_dnd' ? existing.hp : { current: 16, max: 16 },
       ac: existing?.system === 'lite_dnd' ? existing.ac : 14,
       attributes,
@@ -311,6 +350,9 @@ export function createPlayerSheetFromRuleSystem(
           ],
     heroPoints: existing?.system === 'hero_world_yze' ? existing.heroPoints : 3,
     stress: existing?.system === 'hero_world_yze' ? existing.stress : 0,
+    xp: existing?.xp ?? 0,
+    totalXpEarned: existing?.totalXpEarned ?? 0,
+    xpHistory: existing?.xpHistory ?? [],
     customResources,
     inventory: existing?.inventory ?? ['Equipamento Inicial'],
     conditions: existing?.conditions ?? [],

@@ -24,10 +24,13 @@ import {
 } from 'lucide-react';
 import {
   computeRelationProfile,
+  computeRequiredSuccesses,
   LOCATION_ACCESS_LABELS,
   LOCATION_SCOPE_LABELS,
   LOCATION_STATUS_LABELS,
+  resolveThreatLevel,
   SCENE_MODE_META,
+  type CombatTargetTracker,
   type PipelineStepResult,
   type RollRequest,
   type RollResult,
@@ -64,7 +67,9 @@ function stripControlTags(raw: string): string {
   return raw
     .replace(/<ROLL_REQUEST>[\s\S]*?(?:<\/ROLL_REQUEST>|$)/gi, '')
     .replace(/<SCENE_STATE>[\s\S]*?(?:<\/SCENE_STATE>|$)/gi, '')
+    .replace(/<COMBAT_(?:UPDATE|STATE)>[\s\S]*?(?:<\/COMBAT_(?:UPDATE|STATE)>|$)/gi, '')
     .replace(/<INTERNAL_STATE>[\s\S]*?(?:<\/INTERNAL_STATE>|$)/gi, '')
+    .replace(/<\/?(?:SCENE_STATE|ROLL_REQUEST|INTERNAL_STATE|COMBAT_UPDATE|COMBAT_STATE)\b[^>]*>/gi, '')
     .replace(/\[(?:REL[ÓO]GIO F[ÍI]SICO ATUAL|SALA ATUAL EM FOCO|NOTA DE ESTILO)[^\]]*\]/gi, '')
     .trim();
 }
@@ -327,6 +332,13 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
   const [clockDateInput, setClockDateInput] = useState(snapshot.timeline.currentDateISO || '');
   const [clockTimeInput, setClockTimeInput] = useState(snapshot.timeline.currentTimeOfDay || '09:00');
   const [speakerRelationsOpen, setSpeakerRelationsOpen] = useState(false);
+  const [combatDrawerOpen, setCombatDrawerOpen] = useState(false);
+  const [combatBusy, setCombatBusy] = useState(false);
+  const [combatPresetPick, setCombatPresetPick] = useState('');
+  const [combatCustomName, setCombatCustomName] = useState('');
+  const [combatCustomTier, setCombatCustomTier] = useState(3);
+  const [combatCustomCon, setCombatCustomCon] = useState(3);
+  const [lastRollSuccesses, setLastRollSuccesses] = useState<number>(0);
   const [generatingPortrait, setGeneratingPortrait] = useState(false);
 
   // Guided Redo (regenerate last narrator reply with explicit correction instruction)
@@ -1121,6 +1133,9 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
       );
       setStreamingText('');
       applyTurn(res.update);
+      if (rollResult.system === 'hero_world_yze' && rollResult.successes > 0) {
+        setLastRollSuccesses(rollResult.successes);
+      }
     } catch (err) {
       setStreamingText('');
       setError(err instanceof Error ? err.message : 'Erro ao processar rolagem');
@@ -1561,10 +1576,336 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
                 );
               })}
             </div>
-            <span className="text-[10px] text-slate-400 truncate max-w-md">
-              {SCENE_MODE_META[activeInfo.episode.sceneMode ?? 'normal'].description}
-            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setCombatDrawerOpen((v) => !v)}
+                className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold transition ${
+                  combatDrawerOpen || (activeInfo.episode.combatTrackers?.length ?? 0) > 0
+                    ? 'border-rose-500/60 bg-rose-500/20 text-rose-100'
+                    : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-rose-500/40'
+                }`}
+              >
+                ⚔ Contador ({activeInfo.episode.combatTrackers?.length ?? 0})
+              </button>
+              <span className="text-[10px] text-slate-400 truncate max-w-md hidden xl:inline">
+                {SCENE_MODE_META[activeInfo.episode.sceneMode ?? 'normal'].description}
+              </span>
+            </div>
           </div>
+
+          {/* Combat Success Counter Drawer (Threat Tier 1-10 + Constitution -> Required Successes) */}
+          {(combatDrawerOpen ||
+            activeInfo.episode.sceneMode === 'combat' ||
+            (activeInfo.episode.combatTrackers?.length ?? 0) > 0) && (() => {
+            const trackers: CombatTargetTracker[] = activeInfo.episode.combatTrackers ?? [];
+            const persistTrackers = async (next: CombatTargetTracker[]) => {
+              setCombatBusy(true);
+              try {
+                await api.saveCombatTrackers(snapshot.meta.id, next);
+                await onRefresh();
+              } catch (err) {
+                setError(err instanceof Error ? err.message : 'Erro ao atualizar contador de combate');
+              } finally {
+                setCombatBusy(false);
+              }
+            };
+            const updateDelta = (id: string, delta: number) => {
+              const next = trackers.map((t) => {
+                if (t.id !== id) return t;
+                const currentSuccesses = Math.max(0, t.currentSuccesses + delta);
+                const status: CombatTargetTracker['status'] =
+                  currentSuccesses >= t.requiredSuccesses
+                    ? 'defeated'
+                    : currentSuccesses >= Math.ceil(t.requiredSuccesses / 2)
+                      ? 'staggered'
+                      : 'active';
+                return { ...t, currentSuccesses, status };
+              });
+              void persistTrackers(next);
+            };
+            const handleAddTarget = () => {
+              let name = combatCustomName.trim();
+              let threatLevel = combatCustomTier;
+              let constitution: number | undefined = combatCustomCon;
+              let characterId: string | undefined;
+
+              if (combatPresetPick.startsWith('npc:')) {
+                const char = snapshot.characters.find((c) => c.id === combatPresetPick.slice(4));
+                if (char) {
+                  characterId = char.id;
+                  name = name || char.name;
+                  threatLevel = resolveThreatLevel(char) ?? combatCustomTier;
+                  const conEntry = char.stats
+                    ? Object.entries(char.stats).find(([k]) => k.toLowerCase().includes('const') || k.toLowerCase().includes('vigor'))
+                    : undefined;
+                  constitution = conEntry ? conEntry[1] : threatLevel;
+                }
+              } else if (combatPresetPick.startsWith('mook:')) {
+                const mook = (snapshot.worldState.bestiary ?? []).find((b) => b.id === combatPresetPick.slice(5));
+                if (mook) {
+                  name = name || mook.name;
+                  threatLevel = resolveThreatLevel(mook) ?? combatCustomTier;
+                  constitution = mook.constitution ?? threatLevel;
+                }
+              }
+
+              if (!name) return;
+              const requiredSuccesses = computeRequiredSuccesses(threatLevel, constitution);
+              const newTarget: CombatTargetTracker = {
+                id: `cmb_${Date.now().toString(36)}`,
+                characterId,
+                name,
+                threatLevel,
+                constitution,
+                currentSuccesses: 0,
+                requiredSuccesses,
+                status: 'active',
+                notes: '',
+              };
+              setCombatCustomName('');
+              setCombatPresetPick('');
+              void persistTrackers([...trackers, newTarget]);
+            };
+
+            return (
+              <div className="rounded-xl border border-rose-500/35 bg-[#120d16] p-3 space-y-2.5 shadow-lg">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2">
+                    <Flame className="h-3.5 w-3.5 text-rose-400" />
+                    <span className="font-bold text-rose-200">
+                      Placar de Combate — Sucessos para Derrubar (Threat Tier 1–10 + CON)
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {trackers.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={combatBusy}
+                        onClick={() => void persistTrackers([])}
+                        className="text-[10px] text-slate-400 hover:text-rose-300"
+                      >
+                        Limpar todos
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setCombatDrawerOpen(false)}
+                      className="text-[10px] text-slate-400 hover:text-slate-200"
+                    >
+                      Ocultar
+                    </button>
+                  </div>
+                </div>
+
+                {/* Add target controls */}
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <select
+                    value={combatPresetPick}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setCombatPresetPick(val);
+                      if (val.startsWith('npc:')) {
+                        const char = snapshot.characters.find((c) => c.id === val.slice(4));
+                        if (char) {
+                          const tl = resolveThreatLevel(char) ?? 3;
+                          const con = char.stats
+                            ? Object.entries(char.stats).find(([k]) => k.toLowerCase().includes('const') || k.toLowerCase().includes('vigor'))?.[1]
+                            : undefined;
+                          setCombatCustomName(char.name);
+                          setCombatCustomTier(tl);
+                          setCombatCustomCon(con ?? tl);
+                        }
+                      } else if (val.startsWith('mook:')) {
+                        const mook = (snapshot.worldState.bestiary ?? []).find((b) => b.id === val.slice(5));
+                        if (mook) {
+                          const tl = resolveThreatLevel(mook) ?? 2;
+                          setCombatCustomName(mook.name);
+                          setCombatCustomTier(tl);
+                          setCombatCustomCon(mook.constitution ?? tl);
+                        }
+                      }
+                    }}
+                    className="rounded-lg border border-slate-700 bg-[#0b0f18] px-2 py-1 text-[11px] text-slate-200 max-w-[190px]"
+                  >
+                    <option value="">Escolher NPC / Bestiário...</option>
+                    {snapshot.characters.map((c) => (
+                      <option key={c.id} value={`npc:${c.id}`}>
+                        NPC: {c.name} (T{resolveThreatLevel(c) ?? 2})
+                      </option>
+                    ))}
+                    {(snapshot.worldState.bestiary ?? []).map((b) => (
+                      <option key={b.id} value={`mook:${b.id}`}>
+                        Bestiário: {b.name} (T{resolveThreatLevel(b) ?? 2})
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    value={combatCustomName}
+                    onChange={(e) => setCombatCustomName(e.target.value)}
+                    placeholder="Nome do alvo (ex: Juggernaut)"
+                    className="min-w-[140px] flex-1 rounded-lg border border-slate-700 bg-[#0b0f18] px-2 py-1 text-[11px] text-slate-100"
+                  />
+                  <label className="flex items-center gap-1 text-[10px] text-slate-300">
+                    Tier
+                    <input
+                      type="number"
+                      min={1}
+                      max={10}
+                      value={combatCustomTier}
+                      onChange={(e) => setCombatCustomTier(Math.max(1, Math.min(10, Number(e.target.value) || 1)))}
+                      className="w-11 rounded border border-slate-700 bg-[#0b0f18] px-1 py-0.5 text-center font-mono text-rose-300"
+                    />
+                  </label>
+                  <label className="flex items-center gap-1 text-[10px] text-slate-300">
+                    CON
+                    <input
+                      type="number"
+                      min={1}
+                      max={10}
+                      value={combatCustomCon}
+                      onChange={(e) => setCombatCustomCon(Math.max(1, Math.min(10, Number(e.target.value) || 1)))}
+                      className="w-11 rounded border border-slate-700 bg-[#0b0f18] px-1 py-0.5 text-center font-mono text-amber-300"
+                    />
+                  </label>
+                  <span className="font-mono text-[10px] text-slate-400">
+                    = {computeRequiredSuccesses(combatCustomTier, combatCustomCon)} suc.
+                  </span>
+                  <button
+                    type="button"
+                    disabled={combatBusy || !combatCustomName.trim()}
+                    onClick={handleAddTarget}
+                    className="rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500 disabled:opacity-40"
+                  >
+                    + Alvo
+                  </button>
+                </div>
+
+                {/* Active Targets List */}
+                {trackers.length > 0 && (
+                  <div className="grid gap-2 md:grid-cols-2">
+                    {trackers.map((t) => {
+                      const pct = Math.min(100, Math.round((t.currentSuccesses / t.requiredSuccesses) * 100));
+                      const defeated = t.status === 'defeated' || t.currentSuccesses >= t.requiredSuccesses;
+                      const staggered = !defeated && (t.status === 'staggered' || pct >= 50);
+                      return (
+                        <div
+                          key={t.id}
+                          className={`rounded-lg border p-2.5 space-y-1.5 text-xs ${
+                            defeated
+                              ? 'border-emerald-500/40 bg-emerald-500/10'
+                              : staggered
+                                ? 'border-amber-500/40 bg-amber-500/10'
+                                : 'border-slate-800 bg-[#0b0f18]'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-bold text-slate-100">{t.name}</span>
+                              <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-rose-300">
+                                T{t.threatLevel}
+                                {t.constitution ? ` · CON ${t.constitution}` : ''}
+                              </span>
+                              <span
+                                className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
+                                  defeated
+                                    ? 'bg-emerald-500/20 text-emerald-300'
+                                    : staggered
+                                      ? 'bg-amber-500/20 text-amber-200'
+                                      : 'bg-rose-500/20 text-rose-200'
+                                }`}
+                              >
+                                {defeated ? 'Derrotado' : staggered ? 'Abalado' : 'De pé'}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={combatBusy}
+                              onClick={() => void persistTrackers(trackers.filter((x) => x.id !== t.id))}
+                              className="text-slate-500 hover:text-rose-300"
+                              title="Remover alvo"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between font-mono text-[11px]">
+                              <span className="text-slate-300">
+                                Sucessos acumulados:{' '}
+                                <strong className={defeated ? 'text-emerald-300' : 'text-amber-300'}>
+                                  {t.currentSuccesses} / {t.requiredSuccesses}
+                                </strong>
+                              </span>
+                              <span className="text-slate-400">{pct}%</span>
+                            </div>
+                            <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                              <div
+                                className={`h-full rounded-full transition-all ${
+                                  defeated ? 'bg-emerald-400' : staggered ? 'bg-amber-400' : 'bg-rose-500'
+                                }`}
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                            <button
+                              type="button"
+                              disabled={combatBusy || t.currentSuccesses <= 0}
+                              onClick={() => updateDelta(t.id, -1)}
+                              className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300 hover:bg-slate-700 disabled:opacity-35"
+                            >
+                              -1
+                            </button>
+                            {[1, 2, 3].map((d) => (
+                              <button
+                                key={d}
+                                type="button"
+                                disabled={combatBusy}
+                                onClick={() => updateDelta(t.id, d)}
+                                className="rounded bg-rose-600/80 px-2 py-0.5 font-mono text-[11px] font-semibold text-white hover:bg-rose-500 disabled:opacity-40"
+                              >
+                                +{d}
+                              </button>
+                            ))}
+                            {lastRollSuccesses > 0 && !defeated && (
+                              <button
+                                type="button"
+                                disabled={combatBusy}
+                                onClick={() => {
+                                  const apply = lastRollSuccesses;
+                                  setLastRollSuccesses(0);
+                                  updateDelta(t.id, apply);
+                                }}
+                                className="ml-auto rounded border border-amber-400/50 bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/30"
+                              >
+                                Aplicar +{lastRollSuccesses} da rolagem
+                              </button>
+                            )}
+                          </div>
+
+                          <input
+                            defaultValue={t.notes}
+                            onBlur={(e) => {
+                              const nextNote = e.target.value.trim();
+                              if (nextNote !== t.notes) {
+                                void persistTrackers(
+                                  trackers.map((x) => (x.id === t.id ? { ...x, notes: nextNote } : x))
+                                );
+                              }
+                            }}
+                            placeholder="Nota tática (ex: Capacete intacto · continua avançando)..."
+                            className="w-full rounded border border-slate-800 bg-[#121726] px-2 py-0.5 text-[10px] text-slate-300 placeholder-slate-500"
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Speaker 6-Axis Relations Drawer inside Header */}
           {speakerRelationsOpen && activeSpeakerRelations.length > 0 && (

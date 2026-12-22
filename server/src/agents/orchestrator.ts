@@ -14,11 +14,15 @@ import {
   AiCastGenerationOutputSchema,
   CHARACTER_MEDIUM_MEMORY_WINDOW,
   CHARACTER_RECENT_MEMORY_LIMIT,
+  computeRequiredSuccesses,
   GmdNetworkProposalOutputSchema,
   GmdNextEpisodeOutputSchema,
   GmdSeasonPlanOutputSchema,
   KeeperTurnClockOutputSchema,
   KeeperUpdateOutputSchema,
+  LEGACY_THREAT_TO_LEVEL,
+  resolveProgressionMode,
+  resolveThreatLevel,
   RollRequestSchema,
   SCENE_MODE_META,
   ScmUpdateOutputSchema,
@@ -28,6 +32,7 @@ import {
   type Arc,
   type CharacterFile,
   type CharacterTier,
+  type CombatTargetTracker,
   type Episode,
   type GmdNetworkProposalOutput,
   type GmdNextEpisodeOutput,
@@ -35,7 +40,9 @@ import {
   type KeeperTurnClockOutput,
   type KeeperUpdateOutput,
   type PipelineStepResult,
+  type PlayerSheet,
   type PlotSeed,
+  type ProgressionMode,
   type RollRequest,
   type RollResult,
   type ScmUpdateOutput,
@@ -46,6 +53,7 @@ import {
   type WorldRegenerationOutput,
   type WorldTurnReport,
   type WorldHistoryEvent,
+  type XpAwardEntry,
 } from '@rps/shared';
 import { FileMemoryStore, slugifyId, type CampaignSnapshot } from '../storage/fileStore.js';
 import { completeStructuredJson, streamText, type ChatMessage } from '../llm/llmClient.js';
@@ -63,6 +71,7 @@ import { sceneSnapshot, recentSummaries } from '../storage/scene.js';
 import { inside } from '../storage/campaignTransaction.js';
 import { buildNarratorContextPack, filterPrivate } from './contextBuilder.js';
 import { formatRollResultText } from '../rules/diceEngine.js';
+import { evaluateEpisodeXpDeterministic, evaluateEpisodeXpWithAgent } from '../rules/xpEngine.js';
 import {
   advanceTimelineClock,
   describeDaylightForClock,
@@ -85,35 +94,237 @@ export interface ParsedSceneState {
   speakerName?: string;
 }
 
-function tryParseLooseJson(raw: string): Record<string, unknown> | null {
-  const candidates: string[] = [raw.trim()];
-  const firstBrace = raw.indexOf('{');
-  const lastBrace = raw.lastIndexOf('}');
-  if (firstBrace !== -1 && lastBrace > firstBrace) {
-    candidates.push(raw.slice(firstBrace, lastBrace + 1));
+export interface ParsedCombatTargetDirective {
+  id?: string;
+  name: string;
+  threatLevel?: number;
+  constitution?: number;
+  addSuccesses?: number;
+  status?: CombatTargetTracker['status'];
+  notes?: string;
+}
+
+export interface ParsedCombatUpdate {
+  clear?: boolean;
+  targets: ParsedCombatTargetDirective[];
+}
+
+function tryParseLooseJsonValue(raw: string): unknown | null {
+  const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  const candidates: string[] = [cleaned];
+  const firstObj = cleaned.indexOf('{');
+  const lastObj = cleaned.lastIndexOf('}');
+  const firstArr = cleaned.indexOf('[');
+  const lastArr = cleaned.lastIndexOf(']');
+  if (firstObj !== -1 && lastObj > firstObj && (firstArr === -1 || firstObj < firstArr)) {
+    candidates.push(cleaned.slice(firstObj, lastObj + 1));
+  } else if (firstArr !== -1 && lastArr > firstArr) {
+    candidates.push(cleaned.slice(firstArr, lastArr + 1));
   }
   for (const cand of candidates) {
     try {
-      const parsed = JSON.parse(cand);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
-      }
+      return JSON.parse(cand);
     } catch {
       try {
         const repaired = cand
           .replace(/[“”]/g, '"')
           .replace(/[‘’]/g, "'")
+          // Fix missing closing quote on JSON key before colon, e.g. `"constitution:6` -> `"constitution":6`
+          .replace(/"([a-zA-Z_][a-zA-Z0-9_-]*)\s*:/g, '"$1":')
+          // Fix completely unquoted JSON keys, e.g. `{name:"X", con:6}` -> `{"name":"X", "con":6}`
+          .replace(/([{,]\s*)([a-zA-Z_][a-zA-Z0-9_-]*)\s*:/g, '$1"$2":')
           .replace(/,\s*([}\]])/g, '$1');
-        const parsed = JSON.parse(repaired);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          return parsed as Record<string, unknown>;
-        }
+        return JSON.parse(repaired);
       } catch {
-        // continue trying
+        // continue
       }
     }
   }
   return null;
+}
+
+function tryParseLooseJson(raw: string): Record<string, unknown> | null {
+  const parsed = tryParseLooseJsonValue(raw);
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    return parsed as Record<string, unknown>;
+  }
+  return null;
+}
+
+function coerceThreatLevel(raw: unknown): number | undefined {
+  const n = coerceOptionalInt(raw);
+  if (n !== undefined && n >= 1 && n <= 10) return n;
+  if (typeof raw === 'string') {
+    const s = raw.trim().toLowerCase();
+    if (s in LEGACY_THREAT_TO_LEVEL) {
+      return LEGACY_THREAT_TO_LEVEL[s as keyof typeof LEGACY_THREAT_TO_LEVEL];
+    }
+  }
+  return undefined;
+}
+
+function coerceCombatStatus(raw: unknown): CombatTargetTracker['status'] | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const s = raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase();
+  if (s === 'defeated' || s === 'ko' || s === 'dead' || s.includes('derrot') || s.includes('neutraliz') || s.includes('abatid')) return 'defeated';
+  if (s === 'retreated' || s === 'fled' || s === 'escaped' || s.includes('fug') || s.includes('recu')) return 'retreated';
+  if (s === 'staggered' || s.includes('abalad') || s.includes('ferid')) return 'staggered';
+  if (s === 'active' || s.includes('ativ') || s.includes('pe')) return 'active';
+  return undefined;
+}
+
+function parseCombatUpdatePayload(raw: string): ParsedCombatUpdate | null {
+  const parsed = tryParseLooseJsonValue(raw);
+  if (!parsed || typeof parsed !== 'object') return null;
+
+  let clear = false;
+  let rawTargets: unknown[] = [];
+
+  if (Array.isArray(parsed)) {
+    rawTargets = parsed;
+  } else {
+    const obj = parsed as Record<string, unknown>;
+    clear = Boolean(obj.clear ?? obj.end ?? obj.ended ?? obj.combatEnded);
+    const listCandidate = obj.targets ?? obj.enemies ?? obj.opponents ?? obj.upsert ?? obj.combatTrackers;
+    if (Array.isArray(listCandidate)) {
+      rawTargets = listCandidate;
+    } else if (typeof obj.name === 'string' && obj.name.trim()) {
+      rawTargets = [obj];
+    }
+  }
+
+  const targets: ParsedCombatTargetDirective[] = [];
+  for (const item of rawTargets) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const name = String(rec.name ?? rec.target ?? rec.enemy ?? rec.id ?? '').trim().slice(0, 120);
+    if (!name) continue;
+    const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : undefined;
+    const threatLevel = coerceThreatLevel(
+      rec.threatLevel ?? rec.threatLevel_level ?? rec.tier ?? rec.threat ?? rec.threatTier ?? rec.level
+    );
+    const rawCon = coerceOptionalInt(rec.constitution ?? rec.con ?? rec.const);
+    const constitution = rawCon !== undefined ? Math.max(1, Math.min(10, rawCon)) : undefined;
+    const rawAdd = coerceOptionalInt(rec.addSuccesses ?? rec.delta ?? rec.damage ?? rec.hits ?? rec.successesAdded);
+    const addSuccesses = rawAdd !== undefined && rawAdd > 0 ? Math.min(10, rawAdd) : undefined;
+    const status = coerceCombatStatus(rec.status);
+    const notesRaw = String(rec.notes ?? rec.note ?? rec.tacticalNote ?? rec.statusNote ?? '').trim();
+    const notes = notesRaw ? notesRaw.slice(0, 240) : undefined;
+
+    targets.push({ id, name, threatLevel, constitution, addSuccesses, status, notes });
+  }
+
+  if (!clear && targets.length === 0) return null;
+  return { ...(clear ? { clear: true } : {}), targets };
+}
+
+export function applyCombatUpdateToTrackers(
+  snapshot: Pick<CampaignSnapshot, 'characters' | 'worldState'>,
+  existingTrackers: CombatTargetTracker[],
+  update: ParsedCombatUpdate
+): CombatTargetTracker[] {
+  if (update.clear && update.targets.length === 0) {
+    return [];
+  }
+
+  const norm = (s: string) =>
+    s
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+
+  const next: CombatTargetTracker[] = update.clear ? [] : existingTrackers.map((t) => ({ ...t }));
+  const bestiary = snapshot.worldState.bestiary ?? [];
+
+  for (const dir of update.targets) {
+    const dirNorm = norm(dir.name);
+    const dirIdSlug = dir.id ? slugifyId(dir.id, 'tgt') : slugifyId(dir.name, 'tgt');
+
+    // 1. Match canonical NPC or Bestiary entry so server enforces real Threat Tier & CON
+    const matchedNpc = matchExistingCharacter(snapshot.characters, dir.id, dir.name);
+    const matchedMook = matchedNpc
+      ? undefined
+      : bestiary.find((b) => {
+          const bNorm = norm(b.name);
+          const bBase = norm(b.name.split('(')[0]);
+          return (
+            b.id === dirIdSlug ||
+            bNorm === dirNorm ||
+            (bBase.length >= 4 && (dirNorm.includes(bBase) || bBase.includes(dirNorm)))
+          );
+        });
+
+    const canonicalName = matchedNpc?.name ?? matchedMook?.name ?? dir.name;
+    const canonicalCharId = matchedNpc?.id;
+    const npcCon = matchedNpc?.stats
+      ? Object.entries(matchedNpc.stats).find(([k]) => k.toLowerCase().includes('const') || k.toLowerCase().includes('vigor'))?.[1]
+      : undefined;
+
+    const threatLevel =
+      (matchedNpc ? resolveThreatLevel(matchedNpc) : undefined) ??
+      (matchedMook ? resolveThreatLevel(matchedMook) : undefined) ??
+      dir.threatLevel ??
+      3;
+    const constitution =
+      npcCon ??
+      matchedMook?.constitution ??
+      dir.constitution ??
+      threatLevel;
+    const requiredSuccesses = computeRequiredSuccesses(threatLevel, constitution);
+
+    // 2. Match existing tracker if already on board
+    const existingIdx = next.findIndex((t) => {
+      if (canonicalCharId && t.characterId === canonicalCharId) return true;
+      if (dir.id && t.id === dir.id) return true;
+      const tNorm = norm(t.name);
+      return tNorm === dirNorm || tNorm === norm(canonicalName) || (dirNorm.length >= 5 && tNorm.includes(dirNorm));
+    });
+
+    if (existingIdx >= 0) {
+      const prev = next[existingIdx];
+      const added = dir.addSuccesses ?? 0;
+      const currentSuccesses = prev.currentSuccesses + added;
+      const computedStatus: CombatTargetTracker['status'] =
+        dir.status === 'retreated'
+          ? 'retreated'
+          : dir.status === 'defeated' || currentSuccesses >= prev.requiredSuccesses
+            ? 'defeated'
+            : dir.status === 'staggered' || currentSuccesses >= Math.ceil(prev.requiredSuccesses / 2)
+              ? 'staggered'
+              : 'active';
+      next[existingIdx] = {
+        ...prev,
+        currentSuccesses,
+        status: computedStatus,
+        notes: dir.notes ?? prev.notes,
+      };
+    } else if (next.length < 12) {
+      const currentSuccesses = dir.addSuccesses ?? 0;
+      const computedStatus: CombatTargetTracker['status'] =
+        dir.status === 'retreated'
+          ? 'retreated'
+          : dir.status === 'defeated' || currentSuccesses >= requiredSuccesses
+            ? 'defeated'
+            : dir.status === 'staggered' || currentSuccesses >= Math.ceil(requiredSuccesses / 2)
+              ? 'staggered'
+              : 'active';
+      next.push({
+        id: `cmb_${slugifyId(canonicalName, 'alvo').slice(0, 24)}_${crypto.randomUUID().slice(0, 4)}`,
+        ...(canonicalCharId ? { characterId: canonicalCharId } : {}),
+        name: canonicalName,
+        threatLevel,
+        constitution,
+        currentSuccesses,
+        requiredSuccesses,
+        status: computedStatus,
+        notes: dir.notes ?? '',
+      });
+    }
+  }
+
+  return next;
 }
 
 function coerceOptionalInt(val: unknown): number | undefined {
@@ -236,10 +447,23 @@ export function evaluateArcAdvancementGate(
 export function parseNarratorDirectives(
   rawText: string,
   system: 'lite_dnd' | 'hero_world_yze'
-): { prose: string; rollRequest: RollRequest | null; sceneState: ParsedSceneState | null } {
+): {
+  prose: string;
+  rollRequest: RollRequest | null;
+  sceneState: ParsedSceneState | null;
+  combatUpdate: ParsedCombatUpdate | null;
+} {
   let working = rawText;
   let rollRequest: RollRequest | null = null;
   let sceneState: ParsedSceneState | null = null;
+  let combatUpdate: ParsedCombatUpdate | null = null;
+
+  const combatRegex = /<COMBAT_(?:UPDATE|STATE)>\s*([\s\S]*?)(?:\s*<\/COMBAT_(?:UPDATE|STATE)>|$)/i;
+  const combatMatch = working.match(combatRegex);
+  if (combatMatch) {
+    working = working.replace(combatRegex, '');
+    combatUpdate = parseCombatUpdatePayload(combatMatch[1]);
+  }
 
   const sceneRegex = /<SCENE_STATE>\s*([\s\S]*?)(?:\s*<\/SCENE_STATE>|$)/i;
   const sceneMatch = working.match(sceneRegex);
@@ -260,6 +484,15 @@ export function parseNarratorDirectives(
         speakerId: typeof parsed.speakerId === 'string' ? parsed.speakerId : undefined,
         speakerName: typeof parsed.speakerName === 'string' ? parsed.speakerName : undefined,
       };
+      // Fallback: if local LLM placed combatTargets/clearCombat inside <SCENE_STATE>, accept it seamlessly!
+      if (!combatUpdate && (parsed.combatTargets || parsed.clearCombat)) {
+        combatUpdate = parseCombatUpdatePayload(
+          JSON.stringify({
+            clear: Boolean(parsed.clearCombat),
+            targets: Array.isArray(parsed.combatTargets) ? parsed.combatTargets : [],
+          })
+        );
+      }
     }
   }
 
@@ -300,7 +533,8 @@ export function parseNarratorDirectives(
   // Strip any leftover duplicate/dangling directive tags OR accidentally echoed internal server stamps
   working = working
     .replace(/<INTERNAL_STATE>[\s\S]*?(?:<\/INTERNAL_STATE>|$)/gi, '')
-    .replace(/<\/?(?:SCENE_STATE|ROLL_REQUEST|INTERNAL_STATE)\b[^>]*>/gi, '')
+    .replace(/<COMBAT_(?:UPDATE|STATE)>[\s\S]*?(?:<\/COMBAT_(?:UPDATE|STATE)>|$)/gi, '')
+    .replace(/<\/?(?:SCENE_STATE|ROLL_REQUEST|INTERNAL_STATE|COMBAT_UPDATE|COMBAT_STATE)\b[^>]*>/gi, '')
     .replace(/^\s*\[(?:REL[ÓO]GIO F[ÍI]SICO ATUAL|SALA ATUAL EM FOCO|NOTA DE ESTILO)[^\]]*\]\s*$/gim, '')
     .replace(/\[(?:REL[ÓO]GIO F[ÍI]SICO ATUAL|SALA ATUAL EM FOCO|NOTA DE ESTILO)[^\]]*\]/gi, '')
     .replace(/\n{3,}/g, '\n\n')
@@ -309,7 +543,7 @@ export function parseNarratorDirectives(
   if (!working) {
     throw new Error('Resposta vazia do narrador. O turno não foi confirmado.');
   }
-  return { prose: working, rollRequest, sceneState };
+  return { prose: working, rollRequest, sceneState, combatUpdate };
 }
 
 function detectSpeakingCharacter(
@@ -949,7 +1183,7 @@ export class AgentOrchestrator {
         `O clima de **${contextPack.episode.centralTheme}** domina o cenário em **${contextPack.episode.title}** (${contextPack.episode.timeframe.startTime}). As tensões ao redor são imediatas e reais — sem margem para erros. **${refreshedSnapshot.player.name}**, o que você faz?`
     );
 
-    const { prose, sceneState } = parseNarratorDirectives(rawText, refreshedSnapshot.meta.system);
+    const { prose, sceneState, combatUpdate } = parseNarratorDirectives(rawText, refreshedSnapshot.meta.system);
     const speaker = detectSpeakingCharacter(refreshedSnapshot, prose, sceneState);
     const now = new Date().toISOString();
 
@@ -969,6 +1203,13 @@ export class AgentOrchestrator {
     const updatedEpisode = await this.store.getEpisode(campaignId, activeSeasonId, activeArcId, activeEpisodeId);
     updatedEpisode.openingScene = prose;
     updatedEpisode.openingGenerated = true;
+    if (combatUpdate) {
+      updatedEpisode.combatTrackers = applyCombatUpdateToTrackers(
+        refreshedSnapshot,
+        updatedEpisode.combatTrackers ?? [],
+        combatUpdate
+      );
+    }
     await this.store.saveEpisode(campaignId, updatedEpisode);
 
     return { entry, episode: updatedEpisode };
@@ -1157,15 +1398,35 @@ export class AgentOrchestrator {
       : '';
     const activeSceneMode = contextPack.episode.sceneMode ?? 'normal';
     const sceneModeDirective = SCENE_MODE_META[activeSceneMode].narratorDirective;
+    const currentTrackers = contextPack.episode.combatTrackers ?? [];
+    const combatReminderBlock =
+      activeSceneMode !== 'normal' || currentTrackers.length > 0
+        ? [
+            currentTrackers.length > 0
+              ? `Placar de Combate Atual: ${currentTrackers
+                  .map((t) => `${t.name} (${t.currentSuccesses}/${t.requiredSuccesses} sucessos · ${t.status === 'defeated' ? 'DERROTADO' : t.status === 'staggered' ? 'ABALADO' : 'DE PÉ'})`)
+                  .join(' | ')}`
+              : `Placar de Combate Atual: vazio (nenhum alvo cadastrado ainda).`,
+            latestRoll && latestRoll.system === 'hero_world_yze' && latestRoll.successes > 0
+              ? `Rolagem confirmada neste turno: ${latestRoll.successes} sucesso(s). Se acertou algum alvo do Placar, inclua "addSuccesses": ${latestRoll.successes} para ele no <COMBAT_UPDATE>.`
+              : '',
+            `OBRIGATÓRIO EM ${activeSceneMode.toUpperCase()}: ao final da resposta (junto a <SCENE_STATE>), inclua a tag <COMBAT_UPDATE>{"targets":[{"name":"Nome Exato do Inimigo","threatLevel":5,"constitution":6,"addSuccesses":0,"notes":"estado tático"}]}</COMBAT_UPDATE> sempre que houver inimigos ativos, dano confirmado ou reforços — ou <COMBAT_UPDATE>{"clear":true}</COMBAT_UPDATE> se o combate/simulação foi encerrado.`,
+          ]
+            .filter(Boolean)
+            .join('\n')
+        : '';
     const clockStamp = [
       `<INTERNAL_STATE>`,
       `Relógio oficial: ${liveClock.currentInWorldDate}${liveClock.clockProvisional ? ' (provisório)' : ''} | Luz natural real: ${daylightDesc}`,
       `Local: ${liveClock.currentLocationName} | Janela do Episódio: até ${contextPack.episode.timeframe.endLimit} (restam ${formatDeltaLabel(liveAvail)} no recorte do episódio — NÃO confunda o fim da janela do episódio com pôr do sol ou fim do dia!)${roomDetailLine}${manualClockOverrideLine}${redoGuidanceBlock}`,
       `Status de Cena Ativo: ${sceneModeDirective}`,
+      combatReminderBlock,
       `Lembrete de cena (Author's Note): Obedeça rigorosamente o Status de Cena acima. Escreva diálogo natural e direto, fiel à voz, traços físicos permanentes e interesses de cada NPC (com atrito real quando couber). Use detalhes físicos concretos, corte seco após a ação/fala sem moral filosófica nem metáforas clichê, respeite a data/horário oficiais (nunca chame eventos de 2-3 dias atrás de "ontem") e informe "timeCategory" no <SCENE_STATE>.`,
       `REGRA INTERNA: NUNCA imprima, copie ou ecoe <INTERNAL_STATE> nem linhas de relógio/status do servidor na sua resposta visível.`,
       `</INTERNAL_STATE>`,
-    ].join('\n');
+    ]
+      .filter(Boolean)
+      .join('\n');
     const lastUserIdx = messages.length - 1;
     if (lastUserIdx >= 2 && messages[lastUserIdx].role === 'user') {
       messages.splice(lastUserIdx, 0, { role: 'system', content: clockStamp });
@@ -1183,7 +1444,7 @@ export class AgentOrchestrator {
       () => buildMockNarratorReply(snapshot, contextPack.episode, latestInput, latestRoll)
     );
 
-    const { prose, rollRequest: requested, sceneState } = parseNarratorDirectives(rawText, snapshot.meta.system);
+    const { prose, rollRequest: requested, sceneState, combatUpdate } = parseNarratorDirectives(rawText, snapshot.meta.system);
     const rollRequest = latestRoll && !latestRoll.requestId && contextPack.episode.pendingRollRequest
       ? null : requested;
     const now = new Date().toISOString();
@@ -1286,18 +1547,29 @@ export class AgentOrchestrator {
       timestamp: now,
     });
 
-    if (rollRequest) {
+    if (rollRequest || combatUpdate) {
       const episode = await this.store.getEpisode(campaignId, seasonId, arcId, episodeId);
-      episode.pendingRollRequest = rollRequest;
+      if (rollRequest) {
+        episode.pendingRollRequest = rollRequest;
+      }
+      if (combatUpdate) {
+        episode.combatTrackers = applyCombatUpdateToTrackers(
+          snapshot,
+          episode.combatTrackers ?? [],
+          combatUpdate
+        );
+      }
       await this.store.saveEpisode(campaignId, episode);
 
-      await this.store.appendTranscript(campaignId, seasonId, arcId, episodeId, {
-        id: `msg_${crypto.randomUUID().slice(0, 8)}`,
-        role: 'roll_request',
-        content: `Pedido de rolagem: ${rollRequest.reason}`,
-        rollRequest,
-        timestamp: now,
-      });
+      if (rollRequest) {
+        await this.store.appendTranscript(campaignId, seasonId, arcId, episodeId, {
+          id: `msg_${crypto.randomUUID().slice(0, 8)}`,
+          role: 'roll_request',
+          content: `Pedido de rolagem: ${rollRequest.reason}`,
+          rollRequest,
+          timestamp: now,
+        });
+      }
     }
 
     if (useAsyncKeeperClock && !this.inFlightClockSync.has(campaignId)) {
@@ -2123,6 +2395,110 @@ export class AgentOrchestrator {
   }
 
   // =============================================
+  // 8. XP Evaluation across Completed Episodes / Arcs (Tag-based: yze_questions vs dnd_xp)
+  // =============================================
+  async evaluateCampaignXp(
+    campaignId: string,
+    opts?: {
+      scope?: 'pending_completed' | 'arc' | 'episode';
+      seasonId?: string;
+      arcId?: string;
+      episodeId?: string;
+      useAi?: boolean;
+    }
+  ): Promise<{
+    mode: ProgressionMode;
+    awardedTotal: number;
+    entries: XpAwardEntry[];
+    player: PlayerSheet;
+    snapshot: CampaignSnapshot;
+  }> {
+    if (!inside(this.store.campaignDir(campaignId))) {
+      return this.store.transact(campaignId, () => this.evaluateCampaignXp(campaignId, opts));
+    }
+
+    const [settings, snapshot] = await Promise.all([
+      this.store.getSettings(),
+      this.store.getCampaignSnapshot(campaignId),
+    ]);
+    const mode = resolveProgressionMode(snapshot.ruleSystem);
+    const player = structuredClone(snapshot.player);
+    const existingHistory = player.xpHistory ?? [];
+    const awardedEpisodeKeys = new Set(
+      existingHistory
+        .filter((e) => e.episodeId && e.mode !== 'spend')
+        .map((e) => `${e.seasonId ?? ''}::${e.arcId ?? ''}::${e.episodeId}`)
+    );
+
+    const scope = opts?.scope ?? 'pending_completed';
+    const targets: Array<{ seasonId: string; arcId: string; episode: Episode; completedMilestones: number }> = [];
+
+    for (const sEntry of snapshot.seasons) {
+      if (opts?.seasonId && sEntry.season.id !== opts.seasonId) continue;
+      for (const aEntry of sEntry.arcs) {
+        if (opts?.arcId && aEntry.arc.id !== opts.arcId) continue;
+        const completedMilestones = aEntry.arc.milestones.filter((m) => m.completed).length;
+        for (const ep of aEntry.episodes) {
+          if (opts?.episodeId && ep.id !== opts.episodeId) continue;
+          if (scope !== 'episode' && ep.status !== 'completed') continue;
+          const key = `${sEntry.season.id}::${aEntry.arc.id}::${ep.id}`;
+          if (awardedEpisodeKeys.has(key)) continue;
+          targets.push({ seasonId: sEntry.season.id, arcId: aEntry.arc.id, episode: ep, completedMilestones });
+        }
+      }
+    }
+
+    const newEntries: XpAwardEntry[] = [];
+    let awardedTotal = 0;
+
+    for (const target of targets) {
+      const summary = await this.store.getEpisodeSummary(
+        campaignId,
+        target.seasonId,
+        target.arcId,
+        target.episode.id
+      );
+      if (!summary.trim() && scope !== 'episode') continue;
+
+      const input = {
+        seasonId: target.seasonId,
+        arcId: target.arcId,
+        episodeId: target.episode.id,
+        episodeTitle: `Ep. ${target.episode.number} — ${target.episode.title}`,
+        centralTheme: target.episode.centralTheme,
+        summaryMarkdown: summary || target.episode.briefing || target.episode.title,
+        completedMilestonesInArc: target.completedMilestones,
+        playerName: player.name,
+        playerLevel: player.system === 'lite_dnd' ? player.level : 1,
+        mode,
+      };
+
+      const entry =
+        opts?.useAi === false
+          ? evaluateEpisodeXpDeterministic(input)
+          : await evaluateEpisodeXpWithAgent(settings.agents.scm, input);
+
+      newEntries.push(entry);
+      awardedTotal += entry.amount;
+    }
+
+    if (newEntries.length > 0) {
+      player.xp = (player.xp ?? 0) + awardedTotal;
+      player.totalXpEarned = (player.totalXpEarned ?? 0) + awardedTotal;
+      player.xpHistory = [...existingHistory, ...newEntries];
+      await this.store.savePlayer(campaignId, player);
+    }
+
+    return {
+      mode,
+      awardedTotal,
+      entries: newEntries,
+      player,
+      snapshot: await this.store.getCampaignSnapshot(campaignId),
+    };
+  }
+
+  // =============================================
   // 7. Full End-of-Episode Pipeline: SCM -> Keeper -> GMD
   // =============================================
   async endEpisodeAndRunPipeline(
@@ -2170,6 +2546,21 @@ export class AgentOrchestrator {
     finishedEpisode.status = 'completed';
     finishedEpisode.pendingRollRequest = null;
     await this.store.saveEpisode(campaignId, finishedEpisode);
+
+    // 2B. Automatic Episode XP Award (tag-based progressionMode: yze_questions vs dnd_xp)
+    try {
+      const xpRes = await this.evaluateCampaignXp(campaignId, {
+        scope: 'episode',
+        seasonId: activeSeasonId,
+        arcId: activeArcId,
+        episodeId: activeEpisodeId,
+      });
+      if (xpRes.awardedTotal > 0 && steps[0]) {
+        steps[0].summary += ` | XP: +${xpRes.awardedTotal} XP (saldo ${xpRes.player.xp} XP)`;
+      }
+    } catch {
+      // Never block episode completion if XP evaluation encounters an issue
+    }
 
     // 3. GMD: Rewrite if needed & create Next Episode
     const [settings, updatedSnapshot] = await Promise.all([

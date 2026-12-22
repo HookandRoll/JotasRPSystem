@@ -13,6 +13,7 @@ import type {
   CampaignSystem,
   CharacterFile,
   CharacterTier,
+  CombatTargetTracker,
   Episode,
   FactionState,
   GmdNetworkProposalOutput,
@@ -23,6 +24,7 @@ import type {
   LoreDocument,
   PipelineStepResult,
   PlayerSheet,
+  ProgressionMode,
   RelationsFile,
   RollRequest,
   RollResult,
@@ -37,6 +39,7 @@ import type {
   WorldHistoryEvent,
   WorldState,
   WorldTurnReport,
+  XpAwardEntry,
   YzeRollInput,
   YzeRollResult,
 } from '@rps/shared';
@@ -554,6 +557,16 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ rollId: roll.id, applyTraumaToSheet }),
     }),
+  spendHeroPoint: (id: string, rollId: string, count = 1) =>
+    jsonReq<YzeRollResult>(`/api/campaigns/${id}/dice/hero-point`, {
+      method: 'POST',
+      body: JSON.stringify({ rollId, count }),
+    }),
+  negatePushBanes: (id: string, rollId: string) =>
+    jsonReq<YzeRollResult>(`/api/campaigns/${id}/dice/negate-banes`, {
+      method: 'POST',
+      body: JSON.stringify({ rollId }),
+    }),
   discardRoll: (id: string, rollId: string) =>
     jsonReq<{ ok: boolean }>(`/api/campaigns/${id}/dice/discard`, { method: 'POST', body: JSON.stringify({ rollId }) }),
   commitRollStream: (
@@ -568,7 +581,63 @@ export const api = {
       rollEntry: TranscriptEntry;
       narratorEntry?: TranscriptEntry;
       rollRequest?: RollRequest | null;
-    }>(`/api/campaigns/${id}/dice/commit/stream`, { rollId: rollResult.id, resolveWithNarrator, expected }, onToken),
+    }>(
+      `/api/campaigns/${id}/dice/commit/stream`,
+      {
+        rollId: rollResult.id,
+        resolveWithNarrator,
+        ...(rollResult.system === 'hero_world_yze' && rollResult.selectedStunts?.length
+          ? { selectedStunts: rollResult.selectedStunts }
+          : {}),
+        expected,
+      },
+      onToken
+    ),
+
+  // Combat Target Success Trackers
+  saveCombatTrackers: (id: string, trackers: CombatTargetTracker[]) =>
+    jsonReq<Episode>(`/api/campaigns/${id}/episode/combat-trackers`, {
+      method: 'PUT',
+      body: JSON.stringify({ trackers }),
+    }),
+
+  // XP & Progression
+  evaluateXp: (
+    id: string,
+    payload?: {
+      scope?: 'pending_completed' | 'arc' | 'episode';
+      seasonId?: string;
+      arcId?: string;
+      episodeId?: string;
+      useAi?: boolean;
+    }
+  ) =>
+    jsonReq<{
+      mode: ProgressionMode;
+      awardedTotal: number;
+      entries: XpAwardEntry[];
+      player: PlayerSheet;
+      snapshot: CampaignSnapshot;
+    }>(`/api/campaigns/${id}/xp/evaluate`, {
+      method: 'POST',
+      body: JSON.stringify(payload ?? { scope: 'pending_completed' }),
+    }),
+  spendXp: (
+    id: string,
+    action:
+      | { kind: 'skill'; key: string }
+      | { kind: 'power'; powerId: string }
+      | { kind: 'attribute_max'; key: string }
+      | { kind: 'level_up'; hpGain?: number }
+  ) =>
+    jsonReq<{
+      player: PlayerSheet;
+      entry: XpAwardEntry;
+      snapshot: CampaignSnapshot;
+    }>(`/api/campaigns/${id}/xp/spend`, {
+      method: 'POST',
+      body: JSON.stringify(action),
+    }),
 
   // Background Agents
   runScmCheckpoint: (id: string, expected: EpisodeVersion, throughEntryId?: string) =>

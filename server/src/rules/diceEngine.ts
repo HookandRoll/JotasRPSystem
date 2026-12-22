@@ -119,12 +119,14 @@ function summarizeYzeDice(dice: YzeDie[]) {
   let successes = 0;
   let baseBanes = 0;
   let powerBanes = 0;
+  let stressBanes = 0;
   for (const d of dice) {
     if (d.value === 6) successes += 1;
     if (d.value === 1 && d.kind === 'base') baseBanes += 1;
     if (d.value === 1 && d.kind === 'power') powerBanes += 1;
+    if (d.value === 1 && d.kind === 'stress') stressBanes += 1;
   }
-  return { successes, baseBanes, powerBanes };
+  return { successes, baseBanes, powerBanes, stressBanes };
 }
 
 export function rollYze(
@@ -134,21 +136,22 @@ export function rollYze(
   const id = `roll_${crypto.randomUUID().slice(0, 8)}`;
   const timestamp = new Date().toISOString();
 
-  // Year Zero Engine rule: modifiers add/remove Skill dice first; if negative beyond skill dice, reduce base dice (min 1 if pool > 0).
+  // Year Zero Engine rule: modifiers + ally help add/remove Skill dice first; if negative beyond skill dice, reduce base dice.
   let baseCount = input.baseDice;
-  let skillCount = input.skillDice + input.modifier;
+  let skillCount = input.skillDice + input.modifier + (input.helpDice ?? 0);
   if (skillCount < 0) {
     baseCount = Math.max(0, baseCount + skillCount);
     skillCount = 0;
   }
   const powerCount = input.powerDice;
+  const stressCount = Math.max(0, input.stressDice ?? 0);
 
   const dice: YzeDie[] = [];
   const pushDice = (kind: YzeDie['kind'], count: number) => {
     for (let i = 0; i < count; i++) {
       const value = rng(1, 6);
-      // 6s always lock; 1s on base/power lock so pushing cannot erase a bane
-      const locked = value === 6 || (value === 1 && (kind === 'base' || kind === 'power'));
+      // 6s always lock; 1s on base/power/stress lock so pushing cannot erase a bane/panic
+      const locked = value === 6 || (value === 1 && (kind === 'base' || kind === 'power' || kind === 'stress'));
       dice.push({
         id: `${kind}_${i}_${crypto.randomUUID().slice(0, 4)}`,
         kind,
@@ -161,8 +164,11 @@ export function rollYze(
   pushDice('base', baseCount);
   pushDice('skill', skillCount);
   pushDice('power', powerCount);
+  pushDice('stress', stressCount);
 
-  const { successes, baseBanes, powerBanes } = summarizeYzeDice(dice);
+  const { successes: diceSuccesses, baseBanes, powerBanes, stressBanes } = summarizeYzeDice(dice);
+  const heroicSuccesses = Math.max(0, input.heroPointsSpent ?? 0);
+  const successes = diceSuccesses + heroicSuccesses;
   const hasRerollable = dice.some((d) => !d.locked);
 
   return {
@@ -174,8 +180,10 @@ export function rollYze(
     powerName: input.powerName,
     dice,
     successes,
+    heroicSuccesses,
     baseBanes,
     powerBanes,
+    ...(stressBanes > 0 ? { stressBanes } : {}),
     pushed: false,
     canPush: hasRerollable,
     requestId: input.requestId,
@@ -194,7 +202,7 @@ export function pushYzeRoll(
   const nextDice: YzeDie[] = previous.dice.map((die) => {
     if (die.locked) return die;
     const nextValue = rng(1, 6);
-    const locked = nextValue === 6 || (nextValue === 1 && (die.kind === 'base' || die.kind === 'power'));
+    const locked = nextValue === 6 || (nextValue === 1 && (die.kind === 'base' || die.kind === 'power' || die.kind === 'stress'));
     return {
       ...die,
       value: nextValue,
@@ -202,14 +210,17 @@ export function pushYzeRoll(
     };
   });
 
-  const { successes, baseBanes, powerBanes } = summarizeYzeDice(nextDice);
+  const { successes: diceSuccesses, baseBanes, powerBanes, stressBanes } = summarizeYzeDice(nextDice);
+  const heroicSuccesses = previous.heroicSuccesses ?? 0;
 
   return {
     ...previous,
     dice: nextDice,
-    successes,
+    successes: diceSuccesses + heroicSuccesses,
+    heroicSuccesses,
     baseBanes,
     powerBanes,
+    ...(stressBanes > 0 ? { stressBanes } : {}),
     pushed: true,
     canPush: false,
     timestamp: new Date().toISOString(),
@@ -231,9 +242,20 @@ export function formatRollResultText(result: LiteDnDRollResult | YzeRollResult):
   }
 
   const pushTag = result.pushed ? ' (PUSH ROLL!)' : '';
-  const baneText =
-    result.pushed && (result.baseBanes > 0 || result.powerBanes > 0)
+  const heroicCount = result.heroicSuccesses ?? 0;
+  const heroicTag = heroicCount > 0 ? ` · +${heroicCount} Ponto(s) Heroico(s)` : '';
+  const baneText = result.banesNegated
+    ? ' | Complicações do Push absorvidas com Ponto Heroico!'
+    : result.pushed && (result.baseBanes > 0 || result.powerBanes > 0)
       ? ` | Complicações (1s): Base=${result.baseBanes}, Poder=${result.powerBanes}`
+      : '';
+  const stressPanicText =
+    (result.stressBanes ?? 0) > 0
+      ? ` | ⚠ Sobrecarga/Pânico de Stress (${result.stressBanes}× 1 em dado de Stress!)`
+      : '';
+  const stuntsText =
+    result.selectedStunts && result.selectedStunts.length > 0
+      ? ` | Stunts escolhidos: ${result.selectedStunts.join(', ')}`
       : '';
   const outcome =
     result.successes === 0
@@ -241,5 +263,5 @@ export function formatRollResultText(result: LiteDnDRollResult | YzeRollResult):
       : result.successes === 1
         ? 'SUCESSO (1 sucesso)'
         : `SUCESSO EXTRAORDINÁRIO (${result.successes} sucessos / ${result.successes - 1} stunt(s))`;
-  return `🎲 [Year Zero Engine${pushTag}] ${result.reason}: ${outcome}${baneText}`;
+  return `🎲 [Year Zero Engine${pushTag}${heroicTag}] ${result.reason}: ${outcome}${stuntsText}${baneText}${stressPanicText}`;
 }

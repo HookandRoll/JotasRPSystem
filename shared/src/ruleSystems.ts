@@ -3,6 +3,47 @@ import { z } from 'zod';
 export const DiceEngineKindSchema = z.enum(['d20_lite', 'yze_pool']);
 export type DiceEngineKind = z.infer<typeof DiceEngineKindSchema>;
 
+export const ProgressionModeSchema = z.enum(['yze_questions', 'dnd_xp']);
+export type ProgressionMode = z.infer<typeof ProgressionModeSchema>;
+
+export const YZE_XP_COSTS = {
+  skill: 5,
+  power: 5,
+  attributeMax: 10,
+} as const;
+
+/**
+ * Progressive YZE XP costs:
+ * - Attributes (1..10) & Powers (d6): 5 XP up to level 4 (Sobre-Humano Básico), then +5 XP for every level above 4
+ *   (4->5 = 10 XP, 5->6 = 15 XP, 6->7 = 20 XP, 7->8 = 25 XP, 8->9 = 30 XP, 9->10 = 35 XP).
+ * - Skills (0..5): 5 XP up to level 3, 10 XP for 3->4, 15 XP for 4->5.
+ */
+export function getYzeAttributeUpgradeCost(currentMax: number): number {
+  const nextLevel = Math.max(2, Math.round(currentMax) + 1);
+  return nextLevel <= 4 ? 5 : 5 + (nextLevel - 4) * 5;
+}
+
+export function getYzePowerUpgradeCost(currentDice: number): number {
+  const nextDice = Math.max(1, Math.round(currentDice) + 1);
+  return nextDice <= 4 ? 5 : 5 + (nextDice - 4) * 5;
+}
+
+export function getYzeSkillUpgradeCost(currentSkill: number): number {
+  const nextSkill = Math.max(1, Math.round(currentSkill) + 1);
+  return nextSkill <= 3 ? 5 : 5 + (nextSkill - 3) * 5;
+}
+
+export const DND_LEVEL_XP_THRESHOLDS = [
+  0, 300, 900, 2700, 6500, 14000, 23000, 34000, 48000, 64000,
+  85000, 100000, 120000, 140000, 165000, 195000, 225000, 265000, 305000, 355000,
+] as const;
+
+export function getNextDnDLevelThreshold(currentLevel: number): number | null {
+  if (currentLevel < 1) return DND_LEVEL_XP_THRESHOLDS[1];
+  if (currentLevel >= DND_LEVEL_XP_THRESHOLDS.length) return null;
+  return DND_LEVEL_XP_THRESHOLDS[currentLevel];
+}
+
 export const CustomAttributeDefSchema = z.object({
   key: z.string().min(1),
   label: z.string().min(1),
@@ -32,6 +73,7 @@ export const RuleSystemDefinitionSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   baseEngine: DiceEngineKindSchema,
+  progressionMode: ProgressionModeSchema.optional(),
   isBuiltIn: z.boolean().default(false),
   parentSystemId: z.string().optional(),
   description: z.string().default(''),
@@ -47,6 +89,12 @@ export const RuleSystemDefinitionSchema = z.object({
   updatedAt: z.string(),
 });
 export type RuleSystemDefinition = z.infer<typeof RuleSystemDefinitionSchema>;
+
+export function resolveProgressionMode(
+  system: Pick<RuleSystemDefinition, 'baseEngine' | 'progressionMode'>
+): ProgressionMode {
+  return system.progressionMode ?? (system.baseEngine === 'd20_lite' ? 'dnd_xp' : 'yze_questions');
+}
 
 export function validateRuleSystem(system: RuleSystemDefinition) {
   const yze = system.baseEngine === 'yze_pool';
@@ -66,6 +114,7 @@ export const BUILTIN_RULE_SYSTEMS: RuleSystemDefinition[] = [
     id: 'hero_world_yze',
     name: 'Hero World (Year Zero Engine)',
     baseEngine: 'yze_pool',
+    progressionMode: 'yze_questions',
     isBuiltIn: true,
     description:
       'Sistema baseado na Year Zero Engine: pool de d6 (Base + Perícia + Poder/Equipamento), sucessos em 6, stunts e Push Roll sob decisão do jogador.',
@@ -80,7 +129,7 @@ export const BUILTIN_RULE_SYSTEMS: RuleSystemDefinition[] = [
     ],
     skills: ['Combate', 'Atletismo', 'Furtividade', 'Investigação', 'Percepção', 'Persuasão', 'Tecnologia', 'Vontade'],
     extraResources: [
-      { id: 'heroPoints', name: 'Pontos Heroicos', defaultValue: 3, maxValue: 10, description: 'Usados para feitos narrativos dramáticos.' },
+      { id: 'heroPoints', name: 'Pontos Heroicos', defaultValue: 3, maxValue: 10, description: 'Recurso de rolagem: gaste no Dice Roller para garantir +1 sucesso automático por ponto ou realizar feitos narrativos dramáticos.' },
       { id: 'stress', name: 'Stress / Desgaste', defaultValue: 0, maxValue: 10, description: 'Acumula ao forçar poderes ou enfrentar terror/pressão.' },
     ],
     ruleModules: [
@@ -97,6 +146,7 @@ export const BUILTIN_RULE_SYSTEMS: RuleSystemDefinition[] = [
     id: 'lite_dnd',
     name: 'RPG Clássico (LiteDnD)',
     baseEngine: 'd20_lite',
+    progressionMode: 'dnd_xp',
     isBuiltIn: true,
     description:
       'Sistema d20 clássico simplificado com 6 atributos, modificadores automáticos, Vantagem/Desvantagem, CD e críticos naturais 20/1.',

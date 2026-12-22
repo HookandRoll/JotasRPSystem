@@ -61,11 +61,148 @@ export const THREAT_TIER_META: Record<
   },
 };
 
+export const THREAT_LEVEL_META: Record<
+  number,
+  { label: string; shortLabel: string; yzeModifier: number; dndDc: number; baseSuccesses: number; summary: string }
+> = {
+  1: { label: 'Tier 1 · Abaixo / Civil', shortLabel: 'T1 Civil', yzeModifier: 1, dndDc: 8, baseSuccesses: 1, summary: 'Não-combatente ou alvo frágil; cai ou recua em 1 sucesso.' },
+  2: { label: 'Tier 2 · Humano / Capanga', shortLabel: 'T2 Capanga', yzeModifier: 0, dndDc: 10, baseSuccesses: 1, summary: 'Humano comum ou tropa básica; 1 sucesso forte neutraliza.' },
+  3: { label: 'Tier 3 · Ápice Humano', shortLabel: 'T3 Ápice', yzeModifier: -1, dndDc: 13, baseSuccesses: 2, summary: 'Soldado de elite, atleta/artista marcial de ponta (ex: Capitão, Demolidor).' },
+  4: { label: 'Tier 4 · Sobre-humano Baixo', shortLabel: 'T4 Sobre-h. Baixo', yzeModifier: -1, dndDc: 15, baseSuccesses: 3, summary: 'Herói/vilão sobre-humano ágil ou reforçado (ex: Homem-Aranha base).' },
+  5: { label: 'Tier 5 · Sobre-humano Médio', shortLabel: 'T5 Sobre-h. Médio', yzeModifier: -2, dndDc: 16, baseSuccesses: 5, summary: 'Força 10–50t ou regenerador pesado (ex: Luke Cage, Wolverine, Mercúrio).' },
+  6: { label: 'Tier 6 · Sobre-humano Alto', shortLabel: 'T6 Sobre-h. Alto', yzeModifier: -2, dndDc: 18, baseSuccesses: 7, summary: 'Tanque 50–100t ou mestre supremo (ex: Colossus, Coisa, Doutor Destino).' },
+  7: { label: 'Tier 7 · Classe 100+ / Alfa', shortLabel: 'T7 Classe 100+', yzeModifier: -3, dndDc: 19, baseSuccesses: 9, summary: 'Força 100t+ ou psiônico alfa (ex: Thor base, Mulher-Hulk, Emma Frost).' },
+  8: { label: 'Tier 8 · Planetário / Ômega', shortLabel: 'T8 Ômega', yzeModifier: -3, dndDc: 20, baseSuccesses: 12, summary: 'Ameaça massiva/imparável (ex: Hulk em fúria, Juggernaut, Professor X).' },
+  9: { label: 'Tier 9 · Estelar / Cósmico', shortLabel: 'T9 Cósmico', yzeModifier: -4, dndDc: 22, baseSuccesses: 15, summary: 'Poder estelar/cósmico (ex: Thanos, Galactus, Surfista Prateado).' },
+  10: { label: 'Tier 10 · Abstrato / Primordial', shortLabel: 'T10 Abstrato', yzeModifier: -5, dndDc: 25, baseSuccesses: 20, summary: 'Entidade conceitual além de métricas convencionais (ex: Eternidade, Beyonder).' },
+};
+
+export const LEGACY_THREAT_TO_LEVEL: Record<ThreatTier, number> = {
+  civilian: 1,
+  minion: 2,
+  trained: 3,
+  elite: 5,
+  boss: 7,
+  omega: 9,
+};
+
+export const ATTRIBUTE_SCALE_LABELS_1_10: Record<string, Record<number, string>> = {
+  forca: {
+    1: 'Abaixo do Normal',
+    2: 'Humano Comum (1–2x peso)',
+    3: 'Ápice Humano (~500kg)',
+    4: 'Sobre-humano Baixo (até 10t)',
+    5: 'Sobre-humano Médio (10–50t)',
+    6: 'Sobre-humano Alto (50–100t)',
+    7: 'Classe 100+ (100t+)',
+    8: 'Planetário / Colossal',
+    9: 'Estelar / Cósmico',
+    10: 'Incalculável / Abstrato',
+  },
+  agilidade: {
+    1: 'Abaixo do Normal',
+    2: 'Humano Comum (~45 km/h)',
+    3: 'Ápice Humano / Acrobata',
+    4: 'Subsônico (até 1.200 km/h)',
+    5: 'Supersônico (Mach 1–5)',
+    6: 'Hipersônico (Mach 5+)',
+    7: 'Relativístico',
+    8: 'Velocidade da Luz',
+    9: 'Mais Rápido que a Luz (FTL)',
+    10: 'Onipresente / Instantâneo',
+  },
+  mente: {
+    1: 'Prejudicado / Instintivo',
+    2: 'Normal',
+    3: 'Dotado / Treinado',
+    4: 'Gênio / Telepatia Curta',
+    5: 'Supergênio',
+    6: 'Intelecto Supremo',
+    7: 'Psiônico Alfa / Cósmico',
+    8: 'Psiônico Ômega',
+    9: 'Onisciente Local / Cósmico',
+    10: 'Onisciente',
+  },
+  constituicao: {
+    1: 'Frágil',
+    2: 'Normal',
+    3: 'Ápice Humano / Condicionado',
+    4: 'Blindado / Reforçado',
+    5: 'À Prova de Balas / Regenerador',
+    6: 'Super-Resistente',
+    7: 'Quase Invulnerável',
+    8: 'Invulnerável (Planetário)',
+    9: 'Imortal / Cósmico',
+    10: 'Indestrutível / Conceitual',
+  },
+  presenca: {
+    1: 'Apagado / Inseguro',
+    2: 'Humano Comum',
+    3: 'Carismático / Ápice Social',
+    4: 'Imponente / Magnético',
+    5: 'Líder Inspirador / Temido',
+    6: 'Soberano / Amedrontador',
+    7: 'Terror Vivo / Majestade',
+    8: 'Aura Divina / Cataclísmica',
+    9: 'Presença Cósmica / Avatar',
+    10: 'Absoluta / Primordial',
+  },
+};
+
+export function getAttributeScaleLabel(attrKey: string, value: number): string {
+  const norm = attrKey
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+  const clamped = Math.max(1, Math.min(10, Math.round(value)));
+  const bucket =
+    norm.includes('forc') ? ATTRIBUTE_SCALE_LABELS_1_10.forca
+      : norm.includes('agil') || norm.includes('speed') || norm.includes('veloc') ? ATTRIBUTE_SCALE_LABELS_1_10.agilidade
+        : norm.includes('ment') || norm.includes('intel') ? ATTRIBUTE_SCALE_LABELS_1_10.mente
+          : norm.includes('const') || norm.includes('durab') || norm.includes('vigor') ? ATTRIBUTE_SCALE_LABELS_1_10.constituicao
+            : norm.includes('presen') || norm.includes('caris') ? ATTRIBUTE_SCALE_LABELS_1_10.presenca
+              : undefined;
+  return bucket?.[clamped] ?? `Nível ${clamped}`;
+}
+
+export function resolveThreatLevel(subject: { threatLevel?: number; threatTier?: ThreatTier }): number | undefined {
+  if (typeof subject.threatLevel === 'number' && Number.isFinite(subject.threatLevel)) {
+    return Math.max(1, Math.min(10, Math.round(subject.threatLevel)));
+  }
+  if (subject.threatTier) {
+    return LEGACY_THREAT_TO_LEVEL[subject.threatTier];
+  }
+  return undefined;
+}
+
+/**
+ * Computes how many YZE successes are required to defeat/neutralize an opponent
+ * based on Threat Level (1..10) and Constitution (1..10, weighted 70% for physical durability).
+ * Example: Capanga (T2, CON 2) = 1 | Professor X (T8, CON 2) = 3 | Juggernaut (T8, CON 8) = 12.
+ */
+export function computeRequiredSuccesses(threatLevel: number, constitution?: number): number {
+  const t = Math.max(1, Math.min(10, Math.round(threatLevel)));
+  const c = constitution !== undefined ? Math.max(1, Math.min(10, Math.round(constitution))) : t;
+  const weighted = c * 0.7 + t * 0.3;
+  if (weighted <= 2.5) return 1;
+  if (weighted <= 3.5) return 2;
+  if (weighted <= 4.5) return 3;
+  if (weighted <= 5.5) return 5;
+  if (weighted <= 6.5) return 7;
+  if (weighted <= 7.5) return 9;
+  if (weighted <= 8.5) return 12;
+  if (weighted <= 9.5) return 15;
+  return 20;
+}
+
 export const BestiaryEntrySchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   factionId: z.string().default(''),
   threatTier: ThreatTierSchema.default('minion'),
+  threatLevel: z.number().int().min(1).max(10).optional(),
+  constitution: z.number().int().min(1).max(10).optional(),
   role: z.string().default('Capanga / Tropa'),
   description: z.string().default(''),
   equipmentOrPowers: z.string().default(''),
@@ -121,6 +258,8 @@ export const CharacterFileSchema = z.object({
   role: z.string().default('NPC'),
   tier: CharacterTierSchema.default('secondary'),
   threatTier: ThreatTierSchema.optional(),
+  threatLevel: z.number().int().min(1).max(10).optional(),
+  stats: z.record(z.string(), z.number().int().min(1).max(10)).optional(),
   origin: z.enum(['user', 'ai_original', 'imported']).default('user'),
   sourceUrl: z.string().default(''),
   portraitUrl: z.string().default(''),

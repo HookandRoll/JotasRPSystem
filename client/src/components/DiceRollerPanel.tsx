@@ -5,11 +5,16 @@ import {
   RefreshCw,
   Send,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
+  Star,
+  Users,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   liteDnDModifier,
+  YZE_STUNT_OPTIONS,
   type LiteDnDRollResult,
   type PlayerSheet,
   type RollRequest,
@@ -62,6 +67,10 @@ export function DiceRollerPanel({
   const [yzePowerId, setYzePowerId] = useState<string>('');
   const [yzeExtraPowerDice, setYzeExtraPowerDice] = useState<number>(0);
   const [yzeMod, setYzeMod] = useState<number>(0);
+  const [yzeHelpDice, setYzeHelpDice] = useState<number>(0);
+  const [yzeIncludeStress, setYzeIncludeStress] = useState<boolean>(false);
+  const [yzeHeroSpend, setYzeHeroSpend] = useState<number>(0);
+  const [selectedStunts, setSelectedStunts] = useState<string[]>([]);
   const [applyTrauma, setApplyTrauma] = useState<boolean>(true);
 
   useEffect(() => {
@@ -111,8 +120,26 @@ export function DiceRollerPanel({
       }
       setYzeMod(pendingRequest.modifier ?? 0);
       setYzeExtraPowerDice(0);
+      setYzeHelpDice(0);
+      setYzeHeroSpend(0);
+      setSelectedStunts([]);
     }
   }, [pendingRequest, player]);
+
+  useEffect(() => {
+    if (!stagedRoll) {
+      setSelectedStunts([]);
+    } else if (stagedRoll.system === 'hero_world_yze') {
+      const maxStunts = Math.max(0, stagedRoll.successes - 1);
+      setSelectedStunts((prev) => prev.slice(0, maxStunts));
+    }
+  }, [stagedRoll]);
+
+  useEffect(() => {
+    if (player.system === 'hero_world_yze' && yzeHeroSpend > player.heroPoints) {
+      setYzeHeroSpend(player.heroPoints);
+    }
+  }, [player, yzeHeroSpend]);
 
   const dndTotalMod = useMemo(() => {
     if (player.system !== 'lite_dnd') return 0;
@@ -150,6 +177,8 @@ export function DiceRollerPanel({
         });
         setStagedRoll(res);
       } else {
+        const spend = Math.min(yzeHeroSpend, player.heroPoints);
+        const stressDice = yzeIncludeStress ? Math.min(10, Math.max(0, player.stress)) : 0;
         const res = await api.rollDice(campaignId, {
           system: 'hero_world_yze',
           reason: reason.trim() || 'Teste Hero World',
@@ -159,10 +188,18 @@ export function DiceRollerPanel({
           baseDice: yzePool.base,
           skillDice: yzePool.skill,
           powerDice: yzePool.power,
+          stressDice,
+          helpDice: yzeHelpDice,
           modifier: yzeMod,
+          heroPointsSpent: spend,
           requestId: pendingRequest?.id,
         });
         setStagedRoll(res);
+        setYzeHeroSpend(0);
+        setSelectedStunts([]);
+        if (spend > 0) {
+          await onPlayerUpdated();
+        }
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao rolar dados');
@@ -188,6 +225,44 @@ export function DiceRollerPanel({
     }
   }
 
+  async function handleSpendHeroPoint() {
+    if (!stagedRoll || stagedRoll.system !== 'hero_world_yze') return;
+    setError(null);
+    setRolling(true);
+    try {
+      const updated = await api.spendHeroPoint(campaignId, stagedRoll.id, 1);
+      setStagedRoll(updated);
+      await onPlayerUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao gastar Ponto Heroico');
+    } finally {
+      setRolling(false);
+    }
+  }
+
+  async function handleNegateBanes() {
+    if (!stagedRoll || stagedRoll.system !== 'hero_world_yze') return;
+    setError(null);
+    setRolling(true);
+    try {
+      const updated = await api.negatePushBanes(campaignId, stagedRoll.id);
+      setStagedRoll(updated);
+      await onPlayerUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao absorver complicações do Push');
+    } finally {
+      setRolling(false);
+    }
+  }
+
+  function toggleStunt(stunt: string, maxStunts: number) {
+    setSelectedStunts((prev) => {
+      if (prev.includes(stunt)) return prev.filter((s) => s !== stunt);
+      if (prev.length >= maxStunts) return prev;
+      return [...prev, stunt];
+    });
+  }
+
   async function discardRoll() {
     if (!stagedRoll) return;
     setCommitting(true);
@@ -207,8 +282,17 @@ export function DiceRollerPanel({
     setCommitting(true);
     setError(null);
     try {
-      await onCommitRoll(stagedRoll, resolveWithNarrator);
+      const toCommit: RollResult =
+        stagedRoll.system === 'hero_world_yze' && selectedStunts.length > 0
+          ? { ...stagedRoll, selectedStunts }
+          : stagedRoll;
+      const choseStressRelief = selectedStunts.some((s) => s.includes('-1 Stress'));
+      await onCommitRoll(toCommit, resolveWithNarrator);
       setStagedRoll(null);
+      setSelectedStunts([]);
+      if (choseStressRelief) {
+        await onPlayerUpdated();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao registrar rolagem');
     } finally {
@@ -433,12 +517,137 @@ export function DiceRollerPanel({
               </div>
             </div>
 
+            {/* YZE Difficulty Presets */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <label className="text-[11px] text-slate-400">Dificuldade YZE (Mod de Perícia)</label>
+                <span className="font-mono text-[11px] text-slate-300">
+                  {yzeMod >= 0 ? `+${yzeMod}d6` : `${yzeMod}d6`}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-1">
+                {[
+                  { label: 'Fácil +2', val: 2 },
+                  { label: 'Fav. +1', val: 1 },
+                  { label: 'Normal 0', val: 0 },
+                  { label: 'Difícil -1', val: -1 },
+                  { label: 'M. Dif. -2', val: -2 },
+                  { label: 'Extremo -3', val: -3 },
+                ].map((opt) => (
+                  <button
+                    key={opt.val}
+                    type="button"
+                    disabled={!!stagedRoll}
+                    onClick={() => setYzeMod(opt.val)}
+                    className={`rounded-md px-1.5 py-1 text-[10px] font-semibold transition ${
+                      yzeMod === opt.val
+                        ? 'bg-cyan-500 text-slate-950'
+                        : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700 disabled:opacity-40'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* YZE Ally Help + Stress Dice */}
+            <div className="grid grid-cols-1 gap-2 rounded-lg border border-slate-800 bg-[#0d111a] p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-[11px] text-slate-300">
+                  <Users className="h-3.5 w-3.5 text-cyan-400" />
+                  Ajuda de Aliados (YZE):
+                </span>
+                <div className="flex items-center gap-1">
+                  {[0, 1, 2, 3].map((h) => (
+                    <button
+                      key={h}
+                      type="button"
+                      disabled={!!stagedRoll}
+                      onClick={() => setYzeHelpDice(h)}
+                      className={`rounded-md px-2 py-0.5 font-mono text-[11px] font-semibold transition ${
+                        yzeHelpDice === h
+                          ? 'bg-cyan-400 text-slate-950'
+                          : 'bg-slate-800 text-slate-300 hover:bg-slate-700 disabled:opacity-40'
+                      }`}
+                    >
+                      +{h}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 border-t border-slate-800/80 pt-2">
+                <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    disabled={!!stagedRoll || player.stress < 1}
+                    checked={yzeIncludeStress && player.stress > 0}
+                    onChange={(e) => setYzeIncludeStress(e.target.checked)}
+                    className="rounded border-slate-600 bg-slate-900"
+                  />
+                  <span className="flex items-center gap-1">
+                    <Zap className="h-3 w-3 text-rose-400" />
+                    Dados de Stress (6=Sucesso, 1=Pânico)
+                  </span>
+                </label>
+                <span className="rounded-full bg-rose-500/15 px-2 py-0.5 font-mono text-[11px] font-bold text-rose-300">
+                  Stress {player.stress}
+                </span>
+              </div>
+            </div>
+
+            {/* Heroic Points Resource Bar */}
+            <div className="space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/5 p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-300">
+                  <Star className="h-3.5 w-3.5 fill-amber-400/30 text-amber-400" />
+                  Pontos Heroicos
+                </div>
+                <span className="rounded-full bg-amber-500/20 px-2 py-0.5 font-mono text-xs font-bold text-amber-200">
+                  {player.heroPoints} disp.
+                </span>
+              </div>
+              <p className="text-[11px] leading-snug text-slate-400">
+                1 Ponto = <strong className="text-amber-200">+1 sucesso garantido</strong> ou <strong className="text-amber-200">absorver trauma/Stress</strong> de um Push Roll.
+              </p>
+              <div className="flex items-center justify-between gap-2 pt-0.5">
+                <span className="text-[11px] text-slate-300">Garantir já nesta rolagem:</span>
+                <div className="flex items-center gap-1">
+                  {[0, 1, 2].map((n) => {
+                    const unavailable = n > player.heroPoints || !!stagedRoll;
+                    return (
+                      <button
+                        key={n}
+                        type="button"
+                        disabled={unavailable}
+                        onClick={() => setYzeHeroSpend(n)}
+                        className={`rounded-md px-2 py-0.5 font-mono text-[11px] font-semibold transition ${
+                          yzeHeroSpend === n
+                            ? 'bg-amber-400 text-slate-950'
+                            : 'bg-slate-800/90 text-slate-300 hover:bg-slate-700 disabled:opacity-35'
+                        }`}
+                      >
+                        {n === 0 ? '0' : `+${n}★`}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
             <div className="flex items-center justify-between rounded-lg bg-[#0b0f18] px-3 py-2 text-xs">
               <span className="text-slate-400">Pool Total:</span>
-              <div className="flex items-center gap-2 font-mono font-semibold">
-                <span className="text-amber-400">{yzePool.base}B</span>
-                <span className="text-cyan-400">{Math.max(0, yzePool.skill + yzeMod)}P</span>
+              <div className="flex flex-wrap items-center gap-2 font-mono font-semibold">
+                <span className="text-amber-400">{Math.max(0, yzePool.base + Math.min(0, yzePool.skill + yzeMod + yzeHelpDice))}B</span>
+                <span className="text-cyan-400">{Math.max(0, yzePool.skill + yzeMod + yzeHelpDice)}P</span>
                 <span className="text-violet-400">{yzePool.power}E</span>
+                {yzeIncludeStress && player.stress > 0 && (
+                  <span className="text-rose-400">{Math.min(10, player.stress)}S</span>
+                )}
+                {yzeHeroSpend > 0 && (
+                  <span className="text-yellow-300">+{yzeHeroSpend}★</span>
+                )}
               </div>
             </div>
           </div>
@@ -473,7 +682,7 @@ export function DiceRollerPanel({
                 disabled={disabled || rolling || committing}
                 onClick={discardRoll}
                 className="text-slate-500 hover:text-slate-300"
-                title="Descartar rolagem. O custo do Push é mantido."
+                title="Descartar rolagem. Custos de Push ou Pontos Heroicos já gastos são mantidos."
               >
                 <X className="h-4 w-4" />
               </button>
@@ -484,9 +693,14 @@ export function DiceRollerPanel({
             ) : (
               <YzeResultCard
                 result={stagedRoll}
+                heroPointsAvailable={player.system === 'hero_world_yze' ? player.heroPoints : 0}
+                selectedStunts={selectedStunts}
+                onToggleStunt={toggleStunt}
                 applyTrauma={applyTrauma}
                 onToggleTrauma={setApplyTrauma}
                 onPush={handlePushYze}
+                onSpendHeroPoint={handleSpendHeroPoint}
+                onNegateBanes={handleNegateBanes}
                 disabled={rolling || committing}
               />
             )}
@@ -572,22 +786,36 @@ function LiteDnDResultCard({ result }: { result: LiteDnDRollResult }) {
 
 function YzeResultCard({
   result,
+  heroPointsAvailable,
+  selectedStunts,
+  onToggleStunt,
   applyTrauma,
   onToggleTrauma,
   onPush,
+  onSpendHeroPoint,
+  onNegateBanes,
   disabled,
 }: {
   result: YzeRollResult;
+  heroPointsAvailable: number;
+  selectedStunts: string[];
+  onToggleStunt: (stunt: string, maxStunts: number) => void;
   applyTrauma: boolean;
   onToggleTrauma: (val: boolean) => void;
   onPush: () => void;
+  onSpendHeroPoint: () => void;
+  onNegateBanes: () => void;
   disabled: boolean;
 }) {
+  const heroicSuccesses = result.heroicSuccesses ?? 0;
+  const maxStunts = Math.max(0, result.successes - 1);
+  const hasStressDice = result.dice.some((d) => d.kind === 'stress');
+  const stressBanes = result.stressBanes ?? 0;
   return (
     <div className="space-y-3">
-      <div className="flex items-center justify-between">
-        <div>
-          <span className="text-xs text-slate-400">Sucessos (6s): </span>
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-xs text-slate-400">Sucessos:</span>
           <span
             className={`text-lg font-black font-mono ${
               result.successes > 0 ? 'text-emerald-400' : 'text-rose-400'
@@ -595,9 +823,14 @@ function YzeResultCard({
           >
             {result.successes}
           </span>
-          {result.successes > 1 && (
-            <span className="ml-1.5 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
-              +{result.successes - 1} Stunt
+          {heroicSuccesses > 0 && (
+            <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+              +{heroicSuccesses}★ Heroico
+            </span>
+          )}
+          {maxStunts > 0 && (
+            <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+              +{maxStunts} Stunt{maxStunts > 1 ? 's' : ''}
             </span>
           )}
         </div>
@@ -608,17 +841,19 @@ function YzeResultCard({
         )}
       </div>
 
-      {/* Color-coded d6 dice grid */}
+      {/* Color-coded d6 dice grid + guaranteed Heroic tokens */}
       <div className="flex flex-wrap gap-1.5">
         {result.dice.map((die) => {
           const isSix = die.value === 6;
-          const isBane = die.value === 1 && (die.kind === 'base' || die.kind === 'power');
+          const isBane = die.value === 1 && (die.kind === 'base' || die.kind === 'power' || die.kind === 'stress');
           const kindStyles =
             die.kind === 'base'
               ? 'border-amber-500/60 bg-amber-500/15 text-amber-200'
               : die.kind === 'skill'
                 ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-200'
-                : 'border-violet-500/60 bg-violet-500/15 text-violet-200';
+                : die.kind === 'stress'
+                  ? 'border-rose-500/70 bg-rose-500/20 text-rose-200'
+                  : 'border-violet-500/60 bg-violet-500/15 text-violet-200';
           return (
             <div
               key={die.id}
@@ -637,9 +872,19 @@ function YzeResultCard({
             </div>
           );
         })}
+        {Array.from({ length: heroicSuccesses }).map((_, idx) => (
+          <div
+            key={`heroic_${idx}`}
+            title="Sucesso Garantido por Ponto Heroico"
+            className="relative flex h-9 w-9 items-center justify-center rounded-lg border border-yellow-400/80 bg-yellow-400/20 font-mono text-sm font-black text-yellow-200 ring-2 ring-amber-400"
+          >
+            6
+            <span className="absolute -right-1 -top-1 text-[10px] text-yellow-300">★</span>
+          </div>
+        ))}
       </div>
 
-      <div className="flex items-center gap-3 text-[11px] text-slate-400">
+      <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400">
         <span className="flex items-center gap-1">
           <span className="h-2 w-2 rounded-full bg-amber-400" /> Base
         </span>
@@ -649,16 +894,99 @@ function YzeResultCard({
         <span className="flex items-center gap-1">
           <span className="h-2 w-2 rounded-full bg-violet-400" /> Poder
         </span>
+        {hasStressDice && (
+          <span className="flex items-center gap-1 text-rose-300">
+            <span className="h-2 w-2 rounded-full bg-rose-400" /> Stress
+          </span>
+        )}
+        {heroicSuccesses > 0 && (
+          <span className="flex items-center gap-1 text-amber-300">
+            <span className="h-2 w-2 rounded-full bg-yellow-300" /> Heroico
+          </span>
+        )}
       </div>
 
-      {result.pushed && (result.baseBanes > 0 || result.powerBanes > 0) && (
-        <div className="flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 p-2 text-xs text-rose-200">
-          <ShieldAlert className="h-4 w-4 shrink-0 text-rose-400 mt-0.5" />
+      {/* Stress panic warning */}
+      {stressBanes > 0 && (
+        <div className="flex items-start gap-2 rounded-lg border border-rose-500/50 bg-rose-500/15 p-2 text-xs text-rose-200">
+          <Zap className="h-4 w-4 shrink-0 text-rose-400 mt-0.5" />
           <div>
-            Complicações do Push Roll: <strong>{result.baseBanes}</strong> dano(s) em Base,{' '}
-            <strong>{result.powerBanes}</strong> Stress/desgaste de Poder.
+            <strong>Sobrecarga / Pânico de Stress!</strong> ({stressBanes}× 1 em dado de Stress — o Narrator aplicará pressão/reação dramática.)
           </div>
         </div>
+      )}
+
+      {/* YZE Stunts Selector when player has extra successes */}
+      {maxStunts > 0 && (
+        <div className="space-y-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-2.5">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="font-semibold text-emerald-300">
+              Escolher Stunts YZE ({selectedStunts.length}/{maxStunts})
+            </span>
+            <span className="text-slate-400">Enviados ao Narrator</span>
+          </div>
+          <div className="flex flex-wrap gap-1">
+            {YZE_STUNT_OPTIONS.map((stunt) => {
+              const active = selectedStunts.includes(stunt);
+              const capped = !active && selectedStunts.length >= maxStunts;
+              return (
+                <button
+                  key={stunt}
+                  type="button"
+                  disabled={disabled || capped}
+                  onClick={() => onToggleStunt(stunt, maxStunts)}
+                  className={`rounded-md border px-2 py-0.5 text-[10px] font-medium transition ${
+                    active
+                      ? 'border-emerald-400 bg-emerald-500/25 text-emerald-100'
+                      : 'border-slate-700 bg-slate-900/70 text-slate-300 hover:border-emerald-500/40 disabled:opacity-35'
+                  }`}
+                >
+                  {active ? '✓ ' : '+ '}
+                  {stunt}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Post-roll Heroic Point spending */}
+      <button
+        type="button"
+        disabled={disabled || heroPointsAvailable < 1}
+        onClick={onSpendHeroPoint}
+        className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-amber-400/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-40"
+      >
+        <Star className="h-3.5 w-3.5 fill-amber-400/40 text-amber-300" />
+        Gastar 1 Ponto Heroico (+1 Sucesso Garantido · {heroPointsAvailable} disp.)
+      </button>
+
+      {result.pushed && (result.baseBanes > 0 || result.powerBanes > 0) && (
+        result.banesNegated ? (
+          <div className="flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2 text-xs text-emerald-200">
+            <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-400" />
+            Complicações do Push absorvidas com Ponto Heroico (trauma/Stress revertidos!).
+          </div>
+        ) : (
+          <div className="space-y-2 rounded-lg border border-rose-500/40 bg-rose-500/10 p-2 text-xs text-rose-200">
+            <div className="flex items-start gap-2">
+              <ShieldAlert className="h-4 w-4 shrink-0 text-rose-400 mt-0.5" />
+              <div>
+                Complicações do Push Roll: <strong>{result.baseBanes}</strong> dano(s) em Base,{' '}
+                <strong>{result.powerBanes}</strong> Stress/desgaste de Poder.
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={disabled || heroPointsAvailable < 1}
+              onClick={onNegateBanes}
+              className="flex w-full items-center justify-center gap-1.5 rounded-md border border-amber-400/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-40"
+            >
+              <ShieldCheck className="h-3.5 w-3.5 text-amber-300" />
+              Gastar 1 Ponto Heroico (Absorver Trauma/Stress · {heroPointsAvailable} disp.)
+            </button>
+          </div>
+        )
       )}
 
       {result.canPush && !result.pushed && (

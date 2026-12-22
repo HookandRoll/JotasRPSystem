@@ -16,6 +16,7 @@ import {
   CharacterStatusSchema,
   CharacterSubStatusSchema,
   CharacterTierSchema,
+  CombatTargetTrackerSchema,
   FactionStateSchema,
   LocationFileSchema,
   LoreDocumentSchema,
@@ -42,6 +43,7 @@ import {
 import { advanceTimelineClock, diffDaysIso, formatInWorldDate, remainingMinutes, resolveScheduledEventTiming, shiftTimelineClock } from './rules/timeEngine.js';
 import { AgentOrchestrator } from './agents/orchestrator.js';
 import { RollSession } from './rules/rollSession.js';
+import { SpendXpActionSchema, spendPlayerXp } from './rules/xpEngine.js';
 import { getCliAvailability, testAgentConnection } from './llm/llmClient.js';
 
 function sendSse(res: Response, event: string, data: unknown) {
@@ -596,6 +598,8 @@ export function createApp(store: FileMemoryStore) {
                 role: z.string().default('NPC'),
                 tier: CharacterTierSchema.default('secondary'),
                 threatTier: ThreatTierSchema.optional(),
+                threatLevel: z.number().int().min(1).max(10).optional(),
+                stats: z.record(z.string(), z.number().int().min(1).max(10)).optional(),
                 status: CharacterStatusSchema.optional(),
                 subStatus: CharacterSubStatusSchema.optional(),
                 subStatusNote: z.string().default(''),
@@ -732,6 +736,8 @@ export function createApp(store: FileMemoryStore) {
           role: ch.role,
           tier: ch.tier,
           ...(ch.threatTier ? { threatTier: ch.threatTier } : {}),
+          ...(ch.threatLevel ? { threatLevel: ch.threatLevel } : {}),
+          ...(ch.stats ? { stats: ch.stats } : {}),
           origin: ch.origin,
           sourceUrl: ch.sourceUrl,
           portraitUrl: finalPortraitUrl,
@@ -1369,15 +1375,33 @@ export function createApp(store: FileMemoryStore) {
     } catch (error) { next(error); }
   });
 
-  app.post('/api/campaigns/:id/dice/push', async (req, res) => {
-    const data = z.object({ rollId: z.string().min(1), applyTraumaToSheet: z.boolean().default(true) }).parse(req.body);
-    res.json(await rolls.push(getParam(req, 'id'), data.rollId, data.applyTraumaToSheet));
+  app.post('/api/campaigns/:id/dice/push', async (req, res, next) => {
+    try {
+      const data = z.object({ rollId: z.string().min(1), applyTraumaToSheet: z.boolean().default(true) }).parse(req.body);
+      res.json(await rolls.push(getParam(req, 'id'), data.rollId, data.applyTraumaToSheet));
+    } catch (error) { next(error); }
   });
 
-  app.post('/api/campaigns/:id/dice/discard', async (req, res) => {
-    const { rollId } = z.object({ rollId: z.string().min(1) }).parse(req.body);
-    await rolls.discard(getParam(req, 'id'), rollId);
-    res.json({ ok: true });
+  app.post('/api/campaigns/:id/dice/hero-point', async (req, res, next) => {
+    try {
+      const data = z.object({ rollId: z.string().min(1), count: z.number().int().min(1).max(5).default(1) }).parse(req.body);
+      res.json(await rolls.spendHeroPoint(getParam(req, 'id'), data.rollId, data.count));
+    } catch (error) { next(error); }
+  });
+
+  app.post('/api/campaigns/:id/dice/negate-banes', async (req, res, next) => {
+    try {
+      const { rollId } = z.object({ rollId: z.string().min(1) }).parse(req.body);
+      res.json(await rolls.negatePushBanes(getParam(req, 'id'), rollId));
+    } catch (error) { next(error); }
+  });
+
+  app.post('/api/campaigns/:id/dice/discard', async (req, res, next) => {
+    try {
+      const { rollId } = z.object({ rollId: z.string().min(1) }).parse(req.body);
+      await rolls.discard(getParam(req, 'id'), rollId);
+      res.json({ ok: true });
+    } catch (error) { next(error); }
   });
 
   app.post('/api/campaigns/:id/dice/commit/stream', async (req, res) => {
@@ -1387,13 +1411,16 @@ export function createApp(store: FileMemoryStore) {
     res.flushHeaders();
 
     try {
-      const { rollId, resolveWithNarrator } = z.object({
+      const { rollId, resolveWithNarrator, selectedStunts } = z.object({
         rollId: z.string().min(1),
         resolveWithNarrator: z.boolean().default(true),
+        selectedStunts: z.array(z.string()).max(10).optional(),
       }).parse(req.body);
       const id = getParam(req, 'id');
       const result = await playCommand(store, id, 'roll', req.body, async () => {
-        const { roll } = await rolls.pending(id, rollId);
+        const roll = selectedStunts && selectedStunts.length > 0
+          ? await rolls.applySelectedStunts(id, rollId, selectedStunts)
+          : (await rolls.pending(id, rollId)).roll;
         return orchestrator.recordRollAndResolve(id, roll, resolveWithNarrator,
           (token) => sendSse(res, 'token', { token }));
       });
@@ -1402,6 +1429,70 @@ export function createApp(store: FileMemoryStore) {
       sendSse(res, 'error', { message: err instanceof Error ? err.message : String(err) });
     } finally {
       res.end();
+    }
+  });
+
+  // ========================
+  // Combat Target Success Trackers (Active Episode)
+  // ========================
+  app.put('/api/campaigns/:id/episode/combat-trackers', async (req, res, next) => {
+    try {
+      const campaignId = getParam(req, 'id');
+      const { trackers } = z.object({ trackers: z.array(CombatTargetTrackerSchema).max(20) }).parse(req.body);
+      const updatedEpisode = await store.transact(campaignId, async () => {
+        const meta = await store.getCampaignMeta(campaignId);
+        const { activeSeasonId: s, activeArcId: a, activeEpisodeId: e } = meta;
+        if (!s || !a || !e) throw new Error('Nenhum episódio ativo.');
+        const ep = await store.getEpisode(campaignId, s, a, e);
+        return store.saveEpisode(campaignId, { ...ep, combatTrackers: trackers });
+      });
+      res.json(updatedEpisode);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ========================
+  // XP & Progression (Tag-based: yze_questions vs dnd_xp)
+  // ========================
+  app.post('/api/campaigns/:id/xp/evaluate', async (req, res, next) => {
+    try {
+      const body = z
+        .object({
+          scope: z.enum(['pending_completed', 'arc', 'episode']).default('pending_completed'),
+          seasonId: z.string().optional(),
+          arcId: z.string().optional(),
+          episodeId: z.string().optional(),
+          useAi: z.boolean().optional(),
+        })
+        .parse(req.body ?? {});
+      res.json(await orchestrator.evaluateCampaignXp(getParam(req, 'id'), body));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/campaigns/:id/xp/spend', async (req, res, next) => {
+    try {
+      const campaignId = getParam(req, 'id');
+      const action = SpendXpActionSchema.parse(req.body);
+      const result = await store.transact(campaignId, async () => {
+        const [meta, player] = await Promise.all([
+          store.getCampaignMeta(campaignId),
+          store.getPlayer(campaignId),
+        ]);
+        const ruleSystem = await store.getRuleSystem(meta.ruleSystemId);
+        const { player: updatedPlayer, entry } = spendPlayerXp(player, ruleSystem, action);
+        await store.savePlayer(campaignId, updatedPlayer);
+        return {
+          player: updatedPlayer,
+          entry,
+          snapshot: await store.getCampaignSnapshot(campaignId),
+        };
+      });
+      res.json(result);
+    } catch (err) {
+      next(err);
     }
   });
 

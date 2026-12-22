@@ -9,7 +9,7 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import type { RuleSystemDefinition } from '@rps/shared';
+import { resolveProgressionMode, type ProgressionMode, type RuleSystemDefinition } from '@rps/shared';
 import { api, type CampaignSnapshot } from '../api';
 
 interface RuleSystemsViewProps {
@@ -83,6 +83,7 @@ export function RuleSystemsView({
         id: draft.id,
         name: draft.name,
         baseEngine: draft.baseEngine,
+        progressionMode: resolveProgressionMode(draft),
         isBuiltIn: draft.isBuiltIn,
         parentSystemId: draft.parentSystemId,
         description: draft.description,
@@ -192,7 +193,10 @@ export function RuleSystemsView({
                   )}
                 </div>
                 <div className="mt-1 flex items-center justify-between text-[10px] text-slate-400">
-                  <span>{sys.baseEngine === 'yze_pool' ? 'Engine: Year Zero (d6)' : 'Engine: LiteDnD (d20)'}</span>
+                  <span>
+                    {sys.baseEngine === 'yze_pool' ? 'Year Zero (d6)' : 'LiteDnD (d20)'} ·{' '}
+                    {resolveProgressionMode(sys) === 'yze_questions' ? 'XP: 5 Perguntas' : 'XP: D&D Níveis'}
+                  </span>
                   <span>{sys.attributes.length} atr · {sys.skills.length} per</span>
                 </div>
                 {isCampaignActive && (
@@ -302,13 +306,35 @@ export function RuleSystemsView({
                 <label className="text-xs text-slate-400">Motor de Dados Base</label>
                 <select
                   value={draft.baseEngine}
-                  onChange={(e) =>
-                    setDraft({ ...draft, baseEngine: e.target.value as 'yze_pool' | 'd20_lite' })
-                  }
+                  onChange={(e) => {
+                    const nextEngine = e.target.value as 'yze_pool' | 'd20_lite';
+                    setDraft({
+                      ...draft,
+                      baseEngine: nextEngine,
+                      progressionMode: nextEngine === 'd20_lite' ? 'dnd_xp' : 'yze_questions',
+                    });
+                  }}
                   className="mt-1 w-full rounded-lg border border-slate-700 bg-[#0b0f18] px-3 py-1.5 text-sm text-slate-100"
                 >
                   <option value="yze_pool">Year Zero Engine (Pool d6 + Sucessos em 6 + Push Roll)</option>
                   <option value="d20_lite">LiteDnD (1d20 + Modificadores + Vantagem/CD)</option>
+                </select>
+              </div>
+              <div className="md:col-span-2">
+                <label className="text-xs text-slate-400">Tag de Progressão / Cálculo de XP</label>
+                <select
+                  value={resolveProgressionMode(draft)}
+                  onChange={(e) =>
+                    setDraft({ ...draft, progressionMode: e.target.value as ProgressionMode })
+                  }
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-[#0b0f18] px-3 py-1.5 text-sm text-slate-100"
+                >
+                  <option value="yze_questions">
+                    Tag: yze_questions — Year Zero (5 Perguntas por Episódio · 5 XP = +1 Perícia/Poder)
+                  </option>
+                  <option value="dnd_xp">
+                    Tag: dnd_xp — D&D / d20 (XP Numérico por Episódio · Tabela de Níveis)
+                  </option>
                 </select>
               </div>
               <div className="md:col-span-2">

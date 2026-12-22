@@ -135,6 +135,19 @@ export const SCENE_MODE_META: Record<
   },
 };
 
+export const CombatTargetTrackerSchema = z.object({
+  id: z.string().min(1),
+  characterId: z.string().optional(),
+  name: z.string().min(1),
+  threatLevel: z.number().int().min(1).max(10).default(3),
+  constitution: z.number().int().min(1).max(10).optional(),
+  currentSuccesses: z.number().int().min(0).default(0),
+  requiredSuccesses: z.number().int().min(1).max(50).default(2),
+  status: z.enum(['active', 'staggered', 'defeated', 'retreated']).default('active'),
+  notes: z.string().default(''),
+});
+export type CombatTargetTracker = z.infer<typeof CombatTargetTrackerSchema>;
+
 export const EpisodeSchema = z.object({
   id: z.string().min(1),
   seasonId: z.string().min(1),
@@ -151,6 +164,7 @@ export const EpisodeSchema = z.object({
   featuredCharacterIds: z.array(z.string()).default([]),
   featuredLocationId: z.string().default(''),
   sceneMode: SceneModeSchema.default('normal'),
+  combatTrackers: z.array(CombatTargetTrackerSchema).optional(),
   status: z.enum(['planned', 'active', 'completed']).default('planned'),
   stagedRoll: RollResultSchema.optional(),
   pendingRollRequest: RollRequestSchema.nullable().default(null),

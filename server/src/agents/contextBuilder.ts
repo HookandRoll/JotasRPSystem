@@ -9,10 +9,14 @@ import {
   CHARACTER_STATUS_LABELS,
   CHARACTER_SUBSTATUS_LABELS,
   computeRelationProfile,
+  computeRequiredSuccesses,
+  getAttributeScaleLabel,
   LOCATION_ACCESS_LABELS,
   LOCATION_CATEGORY_LABELS,
   LOCATION_SCOPE_LABELS,
   LOCATION_STATUS_LABELS,
+  resolveThreatLevel,
+  THREAT_LEVEL_META,
   THREAT_TIER_META,
   type Arc,
   type Episode,
@@ -512,16 +516,28 @@ export function buildNarratorContextPack(
     includedChars.length > 0
       ? includedChars
           .map((c) => {
-            const tm = c.threatTier ? THREAT_TIER_META[c.threatTier] : null;
-            const yzeFmt = tm ? (tm.yzeModifier >= 0 ? `+${tm.yzeModifier}` : `${tm.yzeModifier}`) : '';
+            const resolvedLvl = resolveThreatLevel(c);
+            const tlMeta = resolvedLvl ? THREAT_LEVEL_META[resolvedLvl] : null;
+            const conStat = c.stats
+              ? Object.entries(c.stats).find(([k]) => k.toLowerCase().includes('const') || k.toLowerCase().includes('vigor'))?.[1]
+              : undefined;
+            const reqSucc = resolvedLvl ? computeRequiredSuccesses(resolvedLvl, conStat) : null;
+            const yzeFmt = tlMeta ? (tlMeta.yzeModifier >= 0 ? `+${tlMeta.yzeModifier}` : `${tlMeta.yzeModifier}`) : '';
+            const statsLine =
+              c.stats && Object.keys(c.stats).length > 0
+                ? `- **Atributos Assimétricos (Escala 1–10 — respeite pontos fortes e brechas!):** ${Object.entries(c.stats)
+                    .map(([k, v]) => `${k} ${v} [${getAttributeScaleLabel(k, v)}]`)
+                    .join(' · ')}`
+                : '';
             const statusLabel = CHARACTER_STATUS_LABELS[c.status ?? 'active'] ?? c.status;
             const subLabel = c.subStatus && c.subStatus !== 'available' ? CHARACTER_SUBSTATUS_LABELS[c.subStatus] : '';
             const statusSummary = [statusLabel, subLabel, c.subStatusNote?.trim()].filter(Boolean).join(' · ');
             const lines = [
               `### ${c.name} (id: "${c.id}" | status: ${statusSummary} | papel: ${c.role})`,
-              tm
-                ? `- **Nível de Ameaça:** ${tm.label} (${snapshot.meta.system === 'hero_world_yze' ? `Mod YZE sugerido: ${yzeFmt}` : `CD sugerida: ${tm.dndDc}`}) — ${tm.summary}`
+              tlMeta && resolvedLvl
+                ? `- **Nível de Ameaça:** ${tlMeta.label} (${snapshot.meta.system === 'hero_world_yze' ? `Mod YZE sugerido: ${yzeFmt} · ~${reqSucc} sucesso(s) p/ derrubar` : `CD sugerida: ${tlMeta.dndDc}`}) — ${tlMeta.summary}`
                 : '',
+              statsLine,
               c.appearance ? `- **Aparência Física:** ${c.appearance}` : '',
               c.personality ? `- **Personalidade:** ${c.personality}` : '',
               c.speechStyle ? `- **Jeito de Falar / Voz:** ${c.speechStyle}` : '',
@@ -549,6 +565,27 @@ export function buildNarratorContextPack(
   );
 
   // === DYNAMIC / ON-DEMAND TAIL (placed at end of contextPack so turn-to-turn changes do NOT invalidate the static GPU KV-cache prefix above!) ===
+
+  const activeCombatTrackers = (episode.combatTrackers ?? []).filter((t) => t.status !== 'retreated');
+  if (activeCombatTrackers.length > 0) {
+    sections.push(
+      ``,
+      `## Placar de Combate Ativo (Contador de Sucessos para Derrubar — OBEDEÇA RIGOROSAMENTE!)`,
+      `> REGRA DE COMBATE: Um inimigo só cai ou é derrotado fisicamente quando seus sucessos acumulados atingem o total necessário (ou por fraqueza tática explícita). Se um oponente pesado (ex.: Juggernaut, Hulk) levou 2/12 sucessos, ele sente o impacto mas CONTINUA lutando e avançando!`,
+      ...activeCombatTrackers.map((t) => {
+        const pct = Math.round((t.currentSuccesses / t.requiredSuccesses) * 100);
+        const stateTag =
+          t.status === 'defeated' || t.currentSuccesses >= t.requiredSuccesses
+            ? 'DERROTADO / FORA DE COMBATE'
+            : t.status === 'staggered' || pct >= 50
+              ? 'ABALADO / FERIDO (ainda de pé)'
+              : 'ATIVO / DE PÉ (segue pressionando)';
+        const conLabel = t.constitution ? ` · CON ${t.constitution}` : '';
+        const noteLabel = t.notes.trim() ? ` | Nota tática: ${t.notes.trim()}` : '';
+        return `- **${t.name}** [Tier ${t.threatLevel}/10${conLabel}]: **${t.currentSuccesses}/${t.requiredSuccesses} sucessos** (${stateTag})${noteLabel}`;
+      })
+    );
+  }
 
   if (hydratedOffScreenLocations.length > 0) {
     sections.push(
