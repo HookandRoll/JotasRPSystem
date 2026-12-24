@@ -68,8 +68,9 @@ function stripControlTags(raw: string): string {
     .replace(/<ROLL_REQUEST>[\s\S]*?(?:<\/ROLL_REQUEST>|$)/gi, '')
     .replace(/<SCENE_STATE>[\s\S]*?(?:<\/SCENE_STATE>|$)/gi, '')
     .replace(/<COMBAT_(?:UPDATE|STATE)>[\s\S]*?(?:<\/COMBAT_(?:UPDATE|STATE)>|$)/gi, '')
+    .replace(/<(?:SCENE_DATE|SCENE_TIME|SCENE_CLOCK|TIME_STATE|WORLD_CLOCK)>[\s\S]*?(?:<\/(?:SCENE_DATE|SCENE_TIME|SCENE_CLOCK|TIME_STATE|WORLD_CLOCK)>|$)/gi, '')
     .replace(/<INTERNAL_STATE>[\s\S]*?(?:<\/INTERNAL_STATE>|$)/gi, '')
-    .replace(/<\/?(?:SCENE_STATE|ROLL_REQUEST|INTERNAL_STATE|COMBAT_UPDATE|COMBAT_STATE)\b[^>]*>/gi, '')
+    .replace(/<\/?(?:SCENE_STATE|SCENE_DATE|SCENE_TIME|SCENE_CLOCK|TIME_STATE|WORLD_CLOCK|ROLL_REQUEST|INTERNAL_STATE|COMBAT_UPDATE|COMBAT_STATE)\b[^>]*>/gi, '')
     .replace(/\[(?:REL[ÓO]GIO F[ÍI]SICO ATUAL|SALA ATUAL EM FOCO|NOTA DE ESTILO)[^\]]*\]/gi, '')
     .trim();
 }
@@ -2158,7 +2159,8 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
                         ))}
                       </div>
                       <textarea
-                        rows={2}
+                        rows={4}
+                        maxLength={8000}
                         value={redoInstruction}
                         onChange={(e) => setRedoInstruction(e.target.value)}
                         onKeyDown={(e) => {
@@ -2168,9 +2170,13 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
                           }
                         }}
                         placeholder="Ex: Esse negócio azul no corredor já foi resolvido antes, não repita isso; continue a conversa normalmente..."
-                        className="w-full rounded-lg border border-slate-700 bg-[#0b0f18] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-amber-400 focus:outline-none"
+                        className="w-full resize-y rounded-lg border border-slate-700 bg-[#0b0f18] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-amber-400 focus:outline-none"
                       />
-                      <div className="flex items-center justify-end gap-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] text-slate-500">
+                          {redoInstruction.length}/8000 caracteres
+                        </span>
+                        <div className="flex items-center gap-2">
                         <button
                           type="button"
                           onClick={() => {
@@ -2189,6 +2195,7 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
                           <RotateCcw className="h-3.5 w-3.5" />
                           Refazer com Instrução
                         </button>
+                        </div>
                       </div>
                     </form>
                   )}

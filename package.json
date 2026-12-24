@@ -1,6 +1,6 @@
 {
   "name": "roleplaying-system",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "workspaces": [
     "shared",
@@ -11,7 +11,7 @@
     "dev": "concurrently -n server,client -c cyan,magenta \"npm run dev -w server\" \"npm run dev -w client\"",
     "dev:server": "npm run dev -w server",
     "dev:client": "npm run dev -w client",
-    "narrator:local": "\"I:\\Ollama\\llama-cpp-turboquant\\build\\bin\\Release\\llama-server.exe\" -m \"I:\\Ollama\\Models\\gemma-4-26B-A4B-it-ultra-uncensored-heretic-Q4_K_M.gguf\" --alias gemma4-heretic --host 127.0.0.1 --port 8080 -c 131072 -np 1 -fa on -ctk q8_0 -ctv q8_0 -ngl auto --no-mmap -rea off --reasoning-budget 0 --temp 0.8 --top-k 40 --top-p 0.95 --min-p 0.05 --dry-multiplier 0.8 --dry-base 1.75 --dry-allowed-length 2 --dry-penalty-last-n 4096 --xtc-probability 0.15 --xtc-threshold 0.10 --samplers \"penalties;dry;top_k;top_p;min_p;xtc;temperature\"",
+    "narrator:local": "\"I:\\Ollama\\llama-cpp-turboquant\\build\\bin\\Release\\llama-server.exe\" -m \"I:\\Ollama\\Models\\gemma-4-26B-A4B-it-ultra-uncensored-heretic-Q4_K_M.gguf\" --alias gemma4-heretic --host 127.0.0.1 --port 8080 -c 131072 -np 1 -fa on -ctk q8_0 -ctv q8_0 -ngl auto --no-mmap -rea off --reasoning-budget 0 --temp 0.8 --top-k 40 --top-p 0.95 --min-p 0.05 --dry-multiplier 0.5 --dry-base 1.75 --dry-allowed-length 4 --dry-penalty-last-n 2048 --xtc-probability 0 --xtc-threshold 0.10 --samplers \"penalties;dry;top_k;top_p;min_p;temperature\"",
     "build": "npm run build -w shared && npm run build -w server && npm run build -w client",
     "test": "npm run test -w server",
     "typecheck": "npm run typecheck -w shared && npm run typecheck -w server && npm run typecheck -w client"

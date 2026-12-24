@@ -1351,7 +1351,7 @@ export function createApp(store: FileMemoryStore) {
     try {
       const id = getParam(req, 'id');
       const { instruction } = z
-        .object({ instruction: z.string().max(1000).optional() })
+        .object({ instruction: z.string().max(8000).optional() })
         .parse(req.body ?? {});
       const result = await orchestrator.regenerateLastNarratorReply(
         id,

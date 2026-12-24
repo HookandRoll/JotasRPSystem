@@ -1,3 +1,36 @@
+# Release `v0.2.0` — Crônica Hierárquica, Combate YZE & Endurecimento do Narrator
+
+Segunda release do **RolePlayingSystem** (`v0.2.0`), consolidando a evolução de regras/combate/XP, a **crônica hierárquica em 3 camadas (Episódios → Arcos → Seasons)**, blindagem de checkpoints e deduplicação do SCM, além de ajustes de estilo e samplers para LLMs locais em português (**67 testes automatizados passando**).
+
+---
+
+## Novidades da `v0.2.0`
+
+### 1. Crônica Hierárquica em 3 Camadas (`Episódios → Arcos → Seasons`)
+- **Resumo Completo de Arco (`seasons/<sId>/arcs/<aId>/summary.md`):** ao concluir um arco, o SCM consolida todos os episódios do arco em um único resumo datado (teto de **10.000 caracteres**, orçamento proporcional por episódio e enxugamento automático sem cortar o desfecho).
+- **Compactação Automática de Arcos Antigos (`summary_compact.md`):** ao concluir um novo arco dentro da mesma Season, os arcos anteriores são condensados automaticamente em **bullet points com datas** (teto de **3.300 caracteres**).
+- **Resumo Consolidado de Season (`seasons/<sId>/summary.md`):** ao encerrar uma Season, o SCM gera um resumo único da temporada inteira (teto de **6.200 caracteres**). Nas temporadas seguintes, o Narrator recebe **apenas** esse resumo da Season anterior, sem carregar episódios ou arcos soltos antigos.
+- **Carregamento no Context Pack (`server/src/storage/scene.ts`, `contextBuilder.ts`):** substitui os 3 episódios truncados por `Crônica de Temporadas Anteriores` + `Arcos Anteriores (Tópicos com Datas)` + `Resumo Completo do Arco Anterior` + `Últimos Episódios do Arco Atual` + `Resumo do Episódio em Andamento (Checkpoint SCM)`.
+
+### 2. Resiliência de Checkpoints, Deduplicação do SCM & Limpeza de Contexto
+- **Digest SHA-256 imune ao Timekeeper (`checkpointTranscriptDigest`):** o hash de verificação de checkpoints agora considera apenas conteúdo narrativo imutável (`id`, `role`, `content`, `speakerId`, `rollRequestId`, `rollResultId`), ignorando atualizações assíncronas de `clockProvisional`/`inWorldClock` e impedindo que checkpoints no meio do episódio quebrem.
+- **Resumo de checkpoint ativo no Narrator:** quando há checkpoint no meio do episódio, o `summary.md` do episódio atual passa a entrar no Context Pack para preservar o início da sessão após 24+ turnos.
+- **Anti-duplicação de NPCs e relações no SCM (`server/src/storage/characterMatcher.ts`):** `applyScmUpdates` e `runScm` casam IDs abreviados/variantes (incluindo prefixo em fronteira `_`) contra o elenco existente antes de gravar fichas e shards de relação, preservando retratos e históricos.
+- **Filtro de NPCs mortos e falsos positivos sob demanda:** personagens com `status: "dead"` não entram mais automaticamente como "presentes" ou `[FORA DE CENA]`; `findMentionedOffScreenCharacters` e `findMentionedOffScreenLocations` ganharam stop-words PT-BR/EN, exclusão de tokens de personagens já presentes em cena e match adjacente para nomes compostos genéricos.
+
+### 3. Regras, Combate, XP Progressivo & Dice Roller Completo (YZE / Escala 1–10)
+- **Dice Roller Year Zero Engine completo (`DiceRollerPanel.tsx`, `diceEngine.ts`, `rollSession.ts`):** pool interativo de `d6` Base/Perícia/Poder, gasto de **Pontos Heroicos** (+1 sucesso garantido), seleção de **Stunts** em sucessos extras e **Push Roll** com custo persistido no servidor.
+- **XP Progressivo automático (`server/src/rules/xpEngine.ts`, `WorldVaultView.tsx`):** avaliação automática de XP ao fim de cada episódio (modo perguntas YZE ou LiteDnD), histórico em `xpHistory` e evolução de atributos/perícias/poderes com custo progressivo.
+- **Threat Tiers 1–10 & Placar de Combate (`<COMBAT_UPDATE>`):** escala assimétrica 1–10 com cálculo de sucessos necessários para derrubar (`computeRequiredSuccesses`), rastreador de alvos persistido por episódio e painel tático integrado em `PlayView.tsx`.
+
+### 4. Narrator Local (PT-BR), Refazer Guiado & Higiene de Tags
+- **Calibração de samplers para `llama-server` em português (`llmClient.ts`, `package.json`):** `dry_multiplier: 0.5`, `dry_allowed_length: 4`, `dry_penalty_last_n: 2048` e `xtc_probability: 0` para evitar quebra de palavras subword em PT-BR mantendo proteção contra loops.
+- **Estilo do Narrator & Author's Note reforçados (`prompts.ts`, `orchestrator.ts`):** ponto de vista fixo em 2ª pessoa (`você`), proibição de menus de múltipla escolha no fim do turno, ban de aberturas clichê repetitivas, condução ativa dos `focusBeats` sem esfriar conflitos e combate/treino viscerais.
+- **Higiene automática de tags (`parseNarratorDirectives`):** normaliza tags quebradas de LLMs locais (`[[NARR...]]` e `[[NPC:...)]`) para `[[NARRATOR]]` e `[[NPC:id]]`.
+- **Refazer com Instrução ampliado (`app.ts`, `PlayView.tsx`):** limite elevado de `1.000` para **`8.000` caracteres**, com `textarea` redimensionável e contador ao vivo.
+
+---
+
 # Release `v0.1.0` — JotasRPSystem (RolePlayingSystem)
 
 Primeira release pública do **RolePlayingSystem**, uma engine narrativa **local-first** de campanhas longas de RPG em TypeScript (`@rps/shared`, `@rps/server`, `@rps/client`) com memória persistente em disco, 4 agentes especializados configuráveis separadamente, Dice Roller integrado e universo vivo.

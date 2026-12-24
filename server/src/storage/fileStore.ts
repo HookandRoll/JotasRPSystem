@@ -49,6 +49,7 @@ import {
 } from '@rps/shared';
 import { decodeSettings, encodeSettings, hasUnprotectedKey } from './secrets.js';
 import { transaction, recover, inside, atomicWriteFile, readText, removeFile, appendLine, names, exists } from './campaignTransaction.js';
+import { matchExistingCharacter } from './characterMatcher.js';
 import { advanceTimelineClock, formatInWorldDate, applyKeeperTime, resolveScheduledEventTiming } from '../rules/timeEngine.js';
 
 export function slugifyId(input: string, fallbackPrefix = 'item'): string {
@@ -544,11 +545,11 @@ export class FileMemoryStore {
     return parsed;
   }
 
-  private readonly rosters = new Map<string, Array<Pick<CharacterFile, 'id' | 'name' | 'currentLocationId'>>>();
+  private readonly rosters = new Map<string, Array<Pick<CharacterFile, 'id' | 'name' | 'currentLocationId' | 'status'>>>();
   async roster(id: string) {
     const cached = this.rosters.get(id);
     if (cached) return cached;
-    const rows = (await this.listCharacters(id)).map(({ id, name, currentLocationId }) => ({ id, name, currentLocationId }));
+    const rows = (await this.listCharacters(id)).map(({ id, name, currentLocationId, status }) => ({ id, name, currentLocationId, status }));
     this.rosters.set(id, rows);
     return rows;
   }
@@ -564,7 +565,7 @@ export class FileMemoryStore {
     }
     results.sort((a, b) => a.name.localeCompare(b.name));
     if (!inside(this.campaignDir(campaignId))) {
-      this.rosters.set(campaignId, results.map(({ id, name, currentLocationId }) => ({ id, name, currentLocationId })));
+      this.rosters.set(campaignId, results.map(({ id, name, currentLocationId, status }) => ({ id, name, currentLocationId, status })));
     }
     return results;
   }
@@ -1098,6 +1099,64 @@ export class FileMemoryStore {
     return readText(p);
   }
 
+  async saveArcSummary(
+    campaignId: string,
+    seasonId: string,
+    arcId: string,
+    summaryMarkdown: string
+  ): Promise<void> {
+    const p = path.join(this.arcDir(campaignId, seasonId, arcId), 'summary.md');
+    await atomicWriteFile(p, summaryMarkdown);
+  }
+
+  async getArcSummary(
+    campaignId: string,
+    seasonId: string,
+    arcId: string
+  ): Promise<string> {
+    const p = path.join(this.arcDir(campaignId, seasonId, arcId), 'summary.md');
+    if (!(await exists(p))) return '';
+    return readText(p);
+  }
+
+  async saveArcCompactSummary(
+    campaignId: string,
+    seasonId: string,
+    arcId: string,
+    summaryMarkdown: string
+  ): Promise<void> {
+    const p = path.join(this.arcDir(campaignId, seasonId, arcId), 'summary_compact.md');
+    await atomicWriteFile(p, summaryMarkdown);
+  }
+
+  async getArcCompactSummary(
+    campaignId: string,
+    seasonId: string,
+    arcId: string
+  ): Promise<string> {
+    const p = path.join(this.arcDir(campaignId, seasonId, arcId), 'summary_compact.md');
+    if (!(await exists(p))) return '';
+    return readText(p);
+  }
+
+  async saveSeasonSummary(
+    campaignId: string,
+    seasonId: string,
+    summaryMarkdown: string
+  ): Promise<void> {
+    const p = path.join(this.seasonDir(campaignId, seasonId), 'summary.md');
+    await atomicWriteFile(p, summaryMarkdown);
+  }
+
+  async getSeasonSummary(
+    campaignId: string,
+    seasonId: string
+  ): Promise<string> {
+    const p = path.join(this.seasonDir(campaignId, seasonId), 'summary.md');
+    if (!(await exists(p))) return '';
+    return readText(p);
+  }
+
   // ====================
   // Snapshot & Patch Applicators
   // ====================
@@ -1143,7 +1202,7 @@ export class FileMemoryStore {
     arcId: string,
     episodeId: string,
     scm: ScmUpdateOutput
-  ): Promise<{ updatedCharacters: number; updatedLocations: number; updatedRelations: number }> {
+  ): Promise<{ updatedCharacters: number; updatedLocations: number; updatedRelations: number; touchedMemoryCharIds: string[] }> {
     const now = new Date().toISOString();
     await this.saveEpisodeSummary(campaignId, seasonId, arcId, episodeId, scm.summaryMarkdown);
 
@@ -1169,14 +1228,22 @@ export class FileMemoryStore {
       return `${memoryDateTag} ${clean}`;
     };
 
-    // 1. Upsert characters
+    // 1. Upsert characters (match against existing roster first to prevent duplicate stub NPCs)
+    const existingChars = await this.listCharacters(campaignId);
+    const idAliasMap = new Map<string, string>();
+    const touchedMemoryCharIds: string[] = [];
     for (const c of scm.characterUpserts) {
-      const safeId = slugifyId(c.id || c.name, 'npc');
-      const existing = await this.getCharacter(campaignId, safeId);
+      const rawSlug = slugifyId(c.id || c.name, 'npc');
+      const matched = matchExistingCharacter(existingChars, c.id, c.name);
+      const safeId = matched?.id ?? rawSlug;
+      if (rawSlug !== safeId) {
+        idAliasMap.set(rawSlug, safeId);
+      }
+      const existing = matched ?? (await this.getCharacter(campaignId, safeId));
       const stampedMemories = c.addMemories.map(stampMemory).filter(Boolean);
       const merged: CharacterFile = {
         id: safeId,
-        name: c.name || existing?.name || safeId,
+        name: existing?.name || c.name || safeId,
         role: c.role ?? existing?.role ?? 'NPC',
         tier: existing?.tier ?? 'secondary',
         origin: existing?.origin ?? 'ai_original',
@@ -1204,7 +1271,16 @@ export class FileMemoryStore {
         tags: existing?.tags ?? [],
         updatedAt: now,
       };
-      await this.saveCharacter(campaignId, merged);
+      const savedChar = await this.saveCharacter(campaignId, merged);
+      const existingIdx = existingChars.findIndex((ch) => ch.id === savedChar.id);
+      if (existingIdx >= 0) {
+        existingChars[existingIdx] = savedChar;
+      } else {
+        existingChars.push(savedChar);
+      }
+      if (stampedMemories.length > 0 && !touchedMemoryCharIds.includes(savedChar.id)) {
+        touchedMemoryCharIds.push(savedChar.id);
+      }
     }
 
     // 2. Upsert locations (+ surgical subLocationUpserts for rooms, objects placed in rooms, and new member quarters)
@@ -1269,18 +1345,26 @@ export class FileMemoryStore {
     }
 
     // 3. Upsert relations (6-axis recalculation written incrementally to per-entity shards!)
+    const resolveRelEntityId = (rawId: string): string => {
+      if (rawId === 'player') return 'player';
+      const slug = slugifyId(rawId, 'npc');
+      const mapped = idAliasMap.get(slug);
+      if (mapped) return mapped;
+      const matched = matchExistingCharacter(existingChars, rawId);
+      return matched?.id ?? slug;
+    };
     if (scm.relationUpserts.length > 0) {
       const involvedIds = new Set<string>();
       for (const r of scm.relationUpserts) {
-        involvedIds.add(r.fromId === 'player' ? 'player' : slugifyId(r.fromId, 'npc'));
-        involvedIds.add(r.toId === 'player' ? 'player' : slugifyId(r.toId, 'npc'));
+        involvedIds.add(resolveRelEntityId(r.fromId));
+        involvedIds.add(resolveRelEntityId(r.toId));
       }
       const existingSubset = await this.getRelationsForEntities(campaignId, Array.from(involvedIds));
       const updatedEntries: RelationEntry[] = [];
 
       for (const r of scm.relationUpserts) {
-        const fromId = r.fromId === 'player' ? 'player' : slugifyId(r.fromId, 'npc');
-        const toId = r.toId === 'player' ? 'player' : slugifyId(r.toId, 'npc');
+        const fromId = resolveRelEntityId(r.fromId);
+        const toId = resolveRelEntityId(r.toId);
         const existing = existingSubset.find((x) => x.fromId === fromId && x.toId === toId);
 
         if (existing) {
@@ -1367,6 +1451,7 @@ export class FileMemoryStore {
       updatedCharacters: scm.characterUpserts.length,
       updatedLocations: scm.locationUpserts.length,
       updatedRelations: scm.relationUpserts.length,
+      touchedMemoryCharIds,
     };
   }
 

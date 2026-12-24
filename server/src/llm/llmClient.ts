@@ -113,15 +113,16 @@ async function streamOpenAICompatible(
     stream: true,
   };
   if (isLocalLlamaServer) {
-    // RP / Creative Writing sampler stack for llama-server (prevents phrase loops & AI slop)
+    // RP / Creative Writing sampler stack for llama-server calibrated for Portuguese subword tokens
+    // (dry_allowed_length=4 prevents breaking multi-token PT-BR words like "ombros"->"omitos"; XTC disabled for PT-BR safety)
     body.top_k = 40;
     body.top_p = 0.95;
     body.min_p = 0.05;
-    body.dry_multiplier = 0.8;
+    body.dry_multiplier = 0.5;
     body.dry_base = 1.75;
-    body.dry_allowed_length = 2;
-    body.dry_penalty_last_n = 4096;
-    body.xtc_probability = 0.15;
+    body.dry_allowed_length = 4;
+    body.dry_penalty_last_n = 2048;
+    body.xtc_probability = 0;
     body.xtc_threshold = 0.1;
   }
 

@@ -24,10 +24,10 @@ export async function sceneSnapshot(store: FileMemoryStore, id: string, input = 
     Promise.all(mentionedLocStubs.map(l => store.getLocation(id, l.id))),
   ]);
   const present = roster.filter(c => episode.featuredCharacterIds.includes(c.id) ||
-    (location && c.currentLocationId === location.id));
-  const included = present.length ? present : roster.slice(0, 6);
+    (location && c.currentLocationId === location.id && c.status !== 'dead'));
+  const included = present.length ? present : roster.filter(c => c.status !== 'dead').slice(0, 6);
   const ids = new Set(['player', ...included.map(c => c.id)]);
-  const offscreen = findMentionedOffScreenCharacters(roster, ids, recentMentions);
+  const offscreen = findMentionedOffScreenCharacters(roster.filter(c => c.status !== 'dead'), ids, recentMentions, included);
   const selected = [...included, ...offscreen];
   const [cards, edges] = await Promise.all([
     Promise.all(selected.map(c => store.getCharacter(id, c.id))),
@@ -42,6 +42,136 @@ export async function sceneSnapshot(store: FileMemoryStore, id: string, input = 
     characters: cards.filter(c => c !== null), relations: { relations: edges, updatedAt: worldState.updatedAt },
     seasons: [{ season, arcs: [{ arc, episodes: [episode] }] }],
   };
+}
+
+export interface NarrativeChronicle {
+  /** Completed previous seasons — ONLY 1 consolidated summary per season (never loose arcs/episodes). */
+  previousSeasons: Array<{ title: string; summary: string }>;
+  /** Older completed arcs in the CURRENT season (older than the immediately previous arc) — compact dated bullet points. */
+  olderArcsInSeason: Array<{ title: string; summary: string }>;
+  /** Immediately previous completed arc in the CURRENT season — full dated summary (~10k chars). */
+  previousArcInSeason: { title: string; summary: string } | null;
+  /** Up to last 3 completed episodes of the CURRENT active arc (0 on Ep 1 of a new arc when previousArcInSeason exists). */
+  recentEpisodesInArc: Array<{ title: string; summary: string }>;
+}
+
+/**
+ * Loads the 3-tier hierarchical campaign chronicle for the Narrator:
+ * - Previous completed Seasons -> ONLY `season_XX/summary.md`
+ * - Older completed Arcs in current Season -> `arc_XX/summary_compact.md` (dated bullet points)
+ * - Immediately previous completed Arc in current Season -> `arc_XX/summary.md` (~10k dated summary)
+ * - Current active Arc -> up to last 3 completed episodes of this arc
+ */
+export async function loadNarrativeChronicle(
+  store: FileMemoryStore,
+  id: string,
+  snapshot: CampaignSnapshot
+): Promise<NarrativeChronicle> {
+  const chronicle: NarrativeChronicle = {
+    previousSeasons: [],
+    olderArcsInSeason: [],
+    previousArcInSeason: null,
+    recentEpisodesInArc: [],
+  };
+  const { activeSeasonId: s, activeArcId: a, activeEpisodeId: e } = snapshot.meta;
+  if (!s || !a || !e) return chronicle;
+
+  const seasons = await store.listSeasons(id);
+  const currentSeasonIdx = seasons.findIndex((x) => x.id === s);
+  if (currentSeasonIdx < 0) return chronicle;
+
+  // 1. Previous completed Seasons (up to last 3) — ONLY Season-level consolidated summary!
+  for (let i = Math.max(0, currentSeasonIdx - 3); i < currentSeasonIdx; i++) {
+    const prevSeason = seasons[i];
+    if (prevSeason.status === 'planned') continue;
+    const seasonSum = (await store.getSeasonSummary(id, prevSeason.id)).trim();
+    if (seasonSum) {
+      chronicle.previousSeasons.push({
+        title: `Season ${prevSeason.number} — ${prevSeason.title}`,
+        summary: seasonSum,
+      });
+    } else {
+      // Legacy fallback: stitch compact/full arc summaries if season/summary.md hasn't been generated yet
+      const arcChunks: string[] = [];
+      for (const arcId of prevSeason.arcOrder) {
+        const arc = await store.getArc(id, prevSeason.id, arcId);
+        if (arc.status !== 'completed') continue;
+        const compact = (await store.getArcCompactSummary(id, prevSeason.id, arcId)).trim();
+        const full = compact || (await store.getArcSummary(id, prevSeason.id, arcId)).trim();
+        if (full) arcChunks.push(`### Arco ${arc.number} — ${arc.title}\n${full.slice(0, 2000)}`);
+      }
+      if (arcChunks.length > 0) {
+        chronicle.previousSeasons.push({
+          title: `Season ${prevSeason.number} — ${prevSeason.title}`,
+          summary: arcChunks.join('\n\n'),
+        });
+      }
+    }
+  }
+
+  // 2. Current Season: completed previous Arcs vs. current active Arc
+  const activeSeason = seasons[currentSeasonIdx];
+  const currentArcIdx = activeSeason.arcOrder.indexOf(a);
+  if (currentArcIdx < 0) return chronicle;
+
+  const completedPrevArcs: Array<{ id: string; number: number; title: string }> = [];
+  for (let n = 0; n < currentArcIdx; n++) {
+    const arcId = activeSeason.arcOrder[n];
+    const arc = await store.getArc(id, activeSeason.id, arcId);
+    if (arc.status === 'completed') {
+      completedPrevArcs.push({ id: arc.id, number: arc.number, title: arc.title });
+    }
+  }
+
+  if (completedPrevArcs.length > 0) {
+    const immediatePrev = completedPrevArcs[completedPrevArcs.length - 1];
+    const fullPrevSummary = (await store.getArcSummary(id, activeSeason.id, immediatePrev.id)).trim();
+    if (fullPrevSummary) {
+      chronicle.previousArcInSeason = {
+        title: `Season ${activeSeason.number} · Arco ${immediatePrev.number} — ${immediatePrev.title}`,
+        summary: fullPrevSummary,
+      };
+    }
+
+    for (let k = 0; k < completedPrevArcs.length - 1; k++) {
+      const oldArc = completedPrevArcs[k];
+      const compact = (await store.getArcCompactSummary(id, activeSeason.id, oldArc.id)).trim();
+      const body = compact || (await store.getArcSummary(id, activeSeason.id, oldArc.id)).trim();
+      if (body) {
+        chronicle.olderArcsInSeason.push({
+          title: `Season ${activeSeason.number} · Arco ${oldArc.number} — ${oldArc.title}`,
+          summary: body,
+        });
+      }
+    }
+  }
+
+  // 3. Completed episodes inside the CURRENT active arc (up to last 3)
+  const activeArc = await store.getArc(id, activeSeason.id, a);
+  const epIdx = activeArc.episodeOrder.indexOf(e);
+  const limit = epIdx >= 0 ? epIdx : activeArc.episodeOrder.length;
+  for (let j = limit - 1; j >= 0 && chronicle.recentEpisodesInArc.length < 3; j--) {
+    const ep = await store.getEpisode(id, activeSeason.id, activeArc.id, activeArc.episodeOrder[j]);
+    if (ep.status !== 'completed') continue;
+    const summary = (await store.getEpisodeSummary(id, activeSeason.id, activeArc.id, ep.id)).trim();
+    if (summary) {
+      chronicle.recentEpisodesInArc.unshift({
+        title: `S${activeSeason.number} A${activeArc.number} Ep${ep.number}`,
+        summary,
+      });
+    }
+  }
+
+  // 4. Legacy fallback ONLY if no previous arc summary or season summary exists yet (e.g. old campaigns before arc summaries)
+  if (
+    chronicle.recentEpisodesInArc.length === 0 &&
+    !chronicle.previousArcInSeason &&
+    chronicle.previousSeasons.length === 0
+  ) {
+    chronicle.recentEpisodesInArc = await recentSummaries(store, id, snapshot);
+  }
+
+  return chronicle;
 }
 
 export async function recentSummaries(store: FileMemoryStore, id: string, snapshot: CampaignSnapshot) {

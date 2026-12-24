@@ -1,4 +1,5 @@
 import type { CampaignSnapshot } from '../storage/fileStore.js';
+import type { NarrativeChronicle } from '../storage/scene.js';
 import {
   extractDayRangeFromTimeframe,
   formatBrDate,
@@ -55,6 +56,9 @@ const GENERIC_LOCATION_WORDS = new Set([
   'navio', 'shopping', 'escola', 'estacao', 'laboratorio', 'laboratorios', 'subterranea',
   'noturna', 'secreta', 'esconderijo', 'fortaleza', 'santuario', 'tuneis', 'docas', 'patio',
   'clube', 'campo', 'casa', 'hotel', 'praca', 'avenida', 'bairro', 'mundo',
+  'azul', 'azulada', 'azulado', 'vermelha', 'vermelho', 'negra', 'negro', 'branca', 'branco',
+  'verde', 'cinza', 'escura', 'escuro', 'leste', 'oeste', 'norte', 'sul', 'agua', 'lago',
+  'mata', 'terra', 'jardim', 'setor', 'bloco', 'andar', 'nivel',
 ]);
 
 export function findMentionedOffScreenLocations<T extends { id: string; name: string }>(
@@ -85,8 +89,8 @@ export function findMentionedOffScreenLocations<T extends { id: string; name: st
     } else if (rawTokens.length === 1 && rawTokens[0].length >= 6) {
       isMentioned = new RegExp(`\\b${rawTokens[0]}\\b`).test(haystack);
     } else if (allBaseTokens.length >= 2) {
-      // Handles names composed of two generic words like "estrada noturna" or "floresta russa"
-      isMentioned = allBaseTokens.slice(0, 2).every((tok) => new RegExp(`\\b${tok}\\b`).test(haystack));
+      // Handles names composed of generic words like "estrada noturna" or "floresta russa" only when adjacent (never scattered across unrelated turns!)
+      isMentioned = new RegExp(`\\b${allBaseTokens[0]}\\s+${allBaseTokens[1]}\\b`).test(haystack);
     }
 
     if (isMentioned) {
@@ -202,22 +206,79 @@ export function findRelevantBestiaryEntries<
   return matched;
 }
 
+const GENERIC_CHARACTER_WORDS = new Set([
+  ...GENERIC_BESTIARY_WORDS,
+  'homem', 'mulher', 'garota', 'garoto', 'menina', 'menino', 'jovem', 'coisa', 'thing',
+  'estrela', 'guerra', 'aranha', 'gorila', 'pantera', 'ferro', 'gelo', 'fogo', 'prata',
+  'ouro', 'verde', 'azul', 'vermelha', 'vermelho', 'branca', 'branco', 'preta', 'preto',
+  'cinza', 'fantasma', 'motoqueiro', 'cavaleiro', 'justiceiro', 'demolidor', 'invisivel',
+  'fantastico', 'estranho', 'destino', 'rainha', 'principe', 'princesa', 'imperatriz',
+  'imperador', 'capitao', 'capitana', 'major', 'coronel', 'sargento', 'tenente', 'agente',
+  'mestre', 'mago', 'bruxa', 'feiticeira', 'magia', 'sombra', 'noite', 'noturno', 'invernal',
+  'jaqueta', 'amarela', 'formiga', 'vespa', 'viuva', 'gaviao', 'arqueiro', 'tocha', 'humana',
+  'humano', 'soldado', 'letal', 'samurai', 'dentes', 'sabre', 'garra', 'sonica', 'cabeca',
+  'martelo', 'campeao', 'imortal', 'tentaculo', 'diretor', 'prototipo', 'identificado',
+  'limpeza', 'tecnico', 'estatua', 'misterioso', 'constructo', 'rede', 'eletrica', 'black',
+  'white', 'silver', 'iron', 'captain', 'doctor', 'master', 'lord', 'king', 'queen', 'star',
+  'super', 'dark', 'moon', 'night', 'winter', 'man', 'woman', 'girl', 'boy', 'the', 'from',
+  'with', 'para', 'como', 'sobre', 'entre',
+]);
+
 export function findMentionedOffScreenCharacters<T extends { id: string; name: string }>(
   allCharacters: T[],
   presentIds: Set<string>,
-  recentTexts: string[]
+  recentTexts: string[],
+  presentCharacters: Array<{ id: string; name: string }> = []
 ): T[] {
   const haystack = normalizeForMatch(recentTexts.join(' \n '));
   if (!haystack.trim()) return [];
+
+  // Collect first/nick tokens of characters ALREADY present in the scene so e.g. mentioning "Hank"
+  // when Hank McCoy is present does NOT pull in off-screen "Henry 'Hank' Pym".
+  const presentNameTokens = new Set<string>();
+  for (const pc of presentCharacters) {
+    for (const tok of normalizeForMatch(pc.name).split(/[^a-z0-9]+/)) {
+      if (tok.length >= 4) presentNameTokens.add(tok);
+    }
+  }
 
   const matched: T[] = [];
   for (const ch of allCharacters) {
     if (presentIds.has(ch.id)) continue;
     const fullName = normalizeForMatch(ch.name);
-    const tokens = fullName.split(/[^a-z0-9]+/).filter((t) => t.length >= 4);
-    const isMentioned =
-      (fullName.length >= 3 && haystack.includes(fullName)) ||
-      tokens.some((tok) => new RegExp(`\\b${tok}\\b`).test(haystack));
+    const baseName = fullName.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+    const baseTokens = baseName
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 4 && !GENERIC_CHARACTER_WORDS.has(t));
+    const allDistinctiveTokens = fullName
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 5 && !GENERIC_CHARACTER_WORDS.has(t) && !presentNameTokens.has(t));
+
+    // Check explicit parenthetical aliases (e.g. "Homem-Aranha", "Magneto", "Doutor Destino") as whole phrases
+    const parenAliases = (fullName.match(/\(([^)]+)\)/g) ?? [])
+      .flatMap((m) => m.slice(1, -1).split('/'))
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 5 && !GENERIC_CHARACTER_WORDS.has(s));
+
+    let isMentioned = false;
+    if (fullName.length >= 5 && haystack.includes(fullName)) {
+      isMentioned = true;
+    } else if (baseName.length >= 5 && haystack.includes(baseName)) {
+      isMentioned = true;
+    } else if (parenAliases.some((al) => new RegExp(`\\b${al.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&')}\\b`).test(haystack))) {
+      isMentioned = true;
+    } else if (baseTokens.length >= 2) {
+      // Match if at least 2 base name tokens appear (e.g. "peter" + "parker"), or 1 unambiguous surname/token >= 5 not shared with present cast
+      const hits = baseTokens.filter((tok) => new RegExp(`\\b${tok}\\b`).test(haystack));
+      if (hits.length >= 2) {
+        isMentioned = true;
+      } else if (hits.length === 1 && hits[0].length >= 5 && !presentNameTokens.has(hits[0])) {
+        isMentioned = true;
+      }
+    } else if (allDistinctiveTokens.length >= 1) {
+      isMentioned = allDistinctiveTokens.some((tok) => new RegExp(`\\b${tok}\\b`).test(haystack));
+    }
+
     if (isMentioned) {
       matched.push(ch);
       if (matched.length >= 6) break; // cap off-screen hydration to keep prompt lean
@@ -246,7 +307,9 @@ export function buildNarratorContextPack(
   arcId: string,
   episodeId: string,
   transcript: TranscriptEntry[],
-  previousEpisodeSummaries: Array<{ title: string; summary: string }>
+  previousEpisodeSummaries: Array<{ title: string; summary: string }>,
+  activeEpisodeSummary = '',
+  chronicle?: NarrativeChronicle
 ): NarratorContextPack {
   const seasonEntry = snapshot.seasons.find((s) => s.season.id === seasonId);
   if (!seasonEntry) throw new Error(`Season não encontrada: ${seasonId}`);
@@ -269,16 +332,20 @@ export function buildNarratorContextPack(
   const relevantChars = snapshot.characters.filter(
     (c) =>
       episode.featuredCharacterIds.includes(c.id) ||
-      (activeLocation && c.currentLocationId === activeLocation.id)
+      (activeLocation && c.currentLocationId === activeLocation.id && c.status !== 'dead')
   );
-  const includedChars = relevantChars.length > 0 ? relevantChars : snapshot.characters.slice(0, 6);
+  const includedChars =
+    relevantChars.length > 0
+      ? relevantChars
+      : snapshot.characters.filter((c) => c.status !== 'dead').slice(0, 6);
   const presentIds = new Set(['player', ...includedChars.map((c) => c.id)]);
 
   // On-Demand Dynamic Mention Retrieval: scan last 4 turns for any off-screen NPC mentioned in dialogue!
   const mentionedOffScreenChars = findMentionedOffScreenCharacters(
-    snapshot.characters,
+    snapshot.characters.filter((c) => c.status !== 'dead'),
     presentIds,
-    recentTurnTexts
+    recentTurnTexts,
+    includedChars
   );
   const allRelevantEntityIds = new Set([
     ...presentIds,
@@ -328,7 +395,7 @@ export function buildNarratorContextPack(
   if (playerLatestMemories.length > 0) {
     const dayTag = snapshot.player.latestDayDateLabel?.trim() || (snapshot.player.latestDayNumber ? `Dia ${snapshot.player.latestDayNumber}` : 'Último Dia');
     playerDiaryLines.push(
-      `- **Memórias Diretas do Último Dia (${dayTag}):** ${playerLatestMemories.join(' | ')}`
+      `- **Memórias Diretas do Último Dia (${dayTag}):** ${playerLatestMemories.slice(-20).join(' | ')}`
     );
   }
 
@@ -423,11 +490,69 @@ export function buildNarratorContextPack(
     );
   }
 
-  if (previousEpisodeSummaries.length > 0) {
+  const trimWithEllipsis = (text: string, limit: number): string =>
+    text.length > limit
+      ? `${text.slice(0, Math.round(limit * 0.35)).trim()}\n[...]\n${text.slice(-Math.round(limit * 0.65)).trim()}`
+      : text;
+
+  if (chronicle) {
+    if (chronicle.previousSeasons.length > 0) {
+      sections.push(
+        ``,
+        `## Crônica de Temporadas Anteriores (Resumo Consolidado — SCM)`,
+        ...chronicle.previousSeasons.map((s) => `### ${s.title}\n${trimWithEllipsis(s.summary, 6500)}`)
+      );
+    }
+    if (chronicle.olderArcsInSeason.length > 0) {
+      sections.push(
+        ``,
+        `## Arcos Anteriores desta Temporada — Marcos em Tópicos com Datas (SCM)`,
+        ...chronicle.olderArcsInSeason.map((a) => `### ${a.title}\n${trimWithEllipsis(a.summary, 3500)}`)
+      );
+    }
+    if (chronicle.previousArcInSeason) {
+      sections.push(
+        ``,
+        `## Resumo Completo do Arco Anterior (SCM)`,
+        `### ${chronicle.previousArcInSeason.title}\n${trimWithEllipsis(chronicle.previousArcInSeason.summary, 10500)}`
+      );
+    }
+    if (chronicle.recentEpisodesInArc.length > 0) {
+      const recentPrev = chronicle.recentEpisodesInArc.slice(-3);
+      sections.push(
+        ``,
+        `## Passado Canônico (Episódios Anteriores do Arco Atual — SCM)`,
+        ...recentPrev.map((s, idx) => {
+          const isMostRecent = idx === recentPrev.length - 1;
+          const limit = isMostRecent ? 7000 : 3000;
+          return `### ${s.title}\n${trimWithEllipsis(s.summary, limit)}`;
+        })
+      );
+    }
+  } else if (previousEpisodeSummaries.length > 0) {
+    const recentPrev = previousEpisodeSummaries.slice(-3);
     sections.push(
       ``,
       `## Passado Canônico (Episódios Anteriores — SCM)`,
-      ...previousEpisodeSummaries.slice(-3).map((s) => `### ${s.title}\n${s.summary}`)
+      ...recentPrev.map((s, idx) => {
+        const isMostRecent = idx === recentPrev.length - 1;
+        const limit = isMostRecent ? 7000 : 3000;
+        return `### ${s.title}\n${trimWithEllipsis(s.summary, limit)}`;
+      })
+    );
+  }
+
+  const trimmedActiveSummary = activeEpisodeSummary.trim();
+  if (trimmedActiveSummary && transcript.length > 0) {
+    const limit = 8000;
+    const activeBody =
+      trimmedActiveSummary.length > limit
+        ? `${trimmedActiveSummary.slice(0, Math.round(limit * 0.35)).trim()}\n[...]\n${trimmedActiveSummary.slice(-Math.round(limit * 0.65)).trim()}`
+        : trimmedActiveSummary;
+    sections.push(
+      ``,
+      `## Resumo do Que Já Aconteceu Neste Episódio (Checkpoint SCM — Episódio em Andamento)`,
+      activeBody
     );
   }
 
@@ -547,7 +672,7 @@ export function buildNarratorContextPack(
               c.actingSubtext
                 ? `- **Subtexto de Atuação (Atue em gestos/hesitações — NUNCA revele o motivo ao jogador):** ${c.actingSubtext}`
                 : '',
-              c.goals.length > 0 ? `- **Objetivos imediatos:** ${c.goals.join(' | ')}` : '',
+              c.goals.length > 0 ? `- **Objetivos imediatos:** ${c.goals.slice(-5).join(' | ')}` : '',
               c.longTermMemorySummary?.trim()
                 ? `- **Memória de Longo Prazo (Histórico Antigo):** ${c.longTermMemorySummary.trim()}`
                 : '',
@@ -674,6 +799,16 @@ export function buildNarratorContextPack(
   }
 
   if (fallbackRelations.length > 0) {
+    const prioritizedRelations = [...fallbackRelations]
+      .sort((a, b) => {
+        const aPlayer = a.fromId === 'player' || a.toId === 'player' ? 1 : 0;
+        const bPlayer = b.fromId === 'player' || b.toId === 'player' ? 1 : 0;
+        if (aPlayer !== bPlayer) return bPlayer - aPlayer;
+        const score = (r: typeof a) =>
+          Math.abs(r.affinity ?? 0) + Math.abs(r.trust ?? 0) + (r.tension ?? 0) + (r.attachment ?? 0);
+        return score(b) - score(a);
+      })
+      .slice(0, 22);
     const nameById = new Map<string, string>([
       ['player', snapshot.player.name],
       ...snapshot.characters.map((c) => [c.id, c.name] as [string, string]),
@@ -681,7 +816,7 @@ export function buildNarratorContextPack(
     sections.push(
       ``,
       `## Dinâmica Interpessoal dos Atores do Episódio (6 Eixos & Arquétipos Únicos — Considere desde o início!)`,
-      ...fallbackRelations.map((r) => {
+      ...prioritizedRelations.map((r) => {
         const profile = computeRelationProfile(r);
         const fromName = nameById.get(r.fromId) ?? r.fromId;
         const toName = nameById.get(r.toId) ?? r.toId;

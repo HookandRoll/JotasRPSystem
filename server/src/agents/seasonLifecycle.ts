@@ -1,83 +1,9 @@
-import { GmdSeasonPlanOutputSchema, type CharacterFile, type GmdSeasonPlanOutput } from '@rps/shared';
+import { GmdSeasonPlanOutputSchema, type GmdSeasonPlanOutput } from '@rps/shared';
 import { FileMemoryStore, slugifyId } from '../storage/fileStore.js';
+import { matchExistingCharacter } from '../storage/characterMatcher.js';
 import { remainingMinutes, syncTimelineFromString, advanceTimelineClock } from '../rules/timeEngine.js';
 
-function normalizeNameKey(raw: string): string {
-  return raw
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .replace(/["'“”‘’]/g, '')
-    .replace(/[^a-z0-9]+/g, ' ')
-    .trim();
-}
-
-function extractNameAliases(rawName: string): string[] {
-  const aliases = new Set<string>();
-  const full = normalizeNameKey(rawName);
-  if (full) aliases.add(full);
-
-  // Outer name without parentheticals: e.g. "Emma Frost (Rainha Branca)" -> "emma frost"
-  const outer = normalizeNameKey(rawName.replace(/\([^)]*\)/g, ' '));
-  if (outer) aliases.add(outer);
-
-  // If outer has quoted nickname like `Henry "Hank" McCoy`, also add `"Hank McCoy"` & `"Henry McCoy"`
-  const quoteMatch = rawName.replace(/\([^)]*\)/g, '').match(/^([^"]*?)\s*["“]([^"”]+)["”]\s*(.*)$/);
-  if (quoteMatch) {
-    const [, first, nick, last] = quoteMatch;
-    const nickLast = normalizeNameKey(`${nick} ${last}`);
-    const firstLast = normalizeNameKey(`${first} ${last}`);
-    if (nickLast) aliases.add(nickLast);
-    if (firstLast) aliases.add(firstLast);
-  }
-
-  // Parenthetical aliases split by "/" — e.g. "(Sprite / Lince Negra)"
-  const parenMatches = rawName.match(/\(([^)]+)\)/g) ?? [];
-  for (const pm of parenMatches) {
-    const inner = pm.slice(1, -1);
-    for (const part of inner.split('/')) {
-      const k = normalizeNameKey(part);
-      if (k.length >= 4) aliases.add(k);
-    }
-  }
-  return Array.from(aliases);
-}
-
-/**
- * Matches a GMD-referenced NPC (by id or name) to an existing character in the campaign
- * so we never create duplicate stub files (`npc_emma_frost` alongside `emma_frost_rainha_branca`).
- */
-export function matchExistingCharacter(
-  characters: CharacterFile[],
-  candidateId?: string,
-  candidateName?: string
-): CharacterFile | undefined {
-  const slugCand = candidateId ? slugifyId(candidateId, 'npc') : '';
-  if (slugCand) {
-    const exactId = characters.find((c) => c.id === slugCand);
-    if (exactId) return exactId;
-  }
-
-  const candAliases = new Set<string>();
-  if (candidateName) {
-    for (const a of extractNameAliases(candidateName)) candAliases.add(a);
-  }
-  if (candidateId) {
-    const strippedId = candidateId.replace(/^npc[_-]/i, '');
-    const k = normalizeNameKey(strippedId);
-    if (k.length >= 4) candAliases.add(k);
-  }
-  if (candAliases.size === 0) return undefined;
-
-  // 1. Exact full-name or outer-name match first
-  for (const ch of characters) {
-    const chAliases = extractNameAliases(ch.name);
-    if (chAliases.some((a) => candAliases.has(a))) {
-      return ch;
-    }
-  }
-  return undefined;
-}
+export { matchExistingCharacter };
 
 async function applyOpening(store: FileMemoryStore, campaignId: string, nextSeasonNumber: number, gmdOutput: GmdSeasonPlanOutput) {
   const now = new Date().toISOString();

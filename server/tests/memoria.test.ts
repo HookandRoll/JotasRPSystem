@@ -242,4 +242,185 @@ describe('Memória Hierárquica, Diário do Protagonista e Blindagem do SCM', ()
     expect(pack.contextText).toContain('Memória de Médio Prazo (20 anteriores):');
     expect(pack.contextText).toContain('Memórias Recentes (Últimas 5):');
   });
+
+  it('evita duplicar NPC quando SCM emite ID abreviado, preserva retrato e consolida relações no ID canônico', async () => {
+    const ctx = await setupActiveCampaign();
+    const now = new Date().toISOString();
+
+    await store.saveCharacter(ctx.id, {
+      id: 'robert_bobby_drake_homem_de_gelo_iceman',
+      name: 'Robert "Bobby" Drake (Homem de Gelo / Iceman)',
+      role: 'Integrante dos X-Men',
+      tier: 'neutral',
+      origin: 'imported',
+      sourceUrl: '',
+      portraitUrl: '/api/campaigns/x/portraits/bobby.jpg',
+      powersOrTraits: 'Criocinese',
+      weaknesses: '',
+      status: 'active',
+      subStatus: 'available',
+      subStatusNote: '',
+      currentLocationId: 'mansao_xavier',
+      appearance: 'Jovem atlético de sorriso fácil.',
+      personality: 'Brincalhão e leal.',
+      speechStyle: 'Informal',
+      exampleDialogue: '',
+      backstory: '',
+      actingSubtext: '',
+      goals: [],
+      secrets: [],
+      memories: [],
+      tags: [],
+      updatedAt: now,
+    });
+
+    await store.applyScmUpdates(ctx.id, ctx.seasonId, ctx.arcId, ctx.episodeId, {
+      summaryMarkdown: 'Bobby ajudou no almoço.',
+      keyEvents: [],
+      characterUpserts: [
+        {
+          id: 'robert_bobby_drake_homem_de_gelo',
+          name: 'Robert "Bobby" Drake (Homem de Gelo / Iceman)',
+          addGoals: [],
+          addSecrets: [],
+          addMemories: ['Ajudou a montar a mesa do almoço.'],
+        },
+      ],
+      locationUpserts: [],
+      relationUpserts: [
+        {
+          fromId: 'robert_bobby_drake_homem_de_gelo',
+          toId: 'player',
+          label: 'Camaradagem',
+          affinityDelta: 1,
+          trustDelta: 0,
+          tensionDelta: 0,
+          fearDelta: 0,
+          respectDelta: 0,
+          attachmentDelta: 0,
+          summary: 'Ajudou no almoço.',
+          addHistory: 'Montou a mesa.',
+        },
+      ],
+      playerUpdates: { addNotes: [], addInventory: [], removeInventory: [], addConditions: [], removeConditions: [] },
+    });
+
+    const chars = await store.listCharacters(ctx.id);
+    const bobbies = chars.filter((c) => c.id.includes('bobby'));
+    expect(bobbies).toHaveLength(1);
+    expect(bobbies[0].id).toBe('robert_bobby_drake_homem_de_gelo_iceman');
+    expect(bobbies[0].portraitUrl).toBe('/api/campaigns/x/portraits/bobby.jpg');
+    expect(bobbies[0].memories.some((m) => m.includes('mesa do almoço'))).toBe(true);
+
+    const rels = await store.getRelations(ctx.id);
+    expect(rels.relations.some((r) => r.fromId === 'robert_bobby_drake_homem_de_gelo_iceman' && r.toId === 'player')).toBe(true);
+    expect(rels.relations.some((r) => r.fromId === 'robert_bobby_drake_homem_de_gelo')).toBe(false);
+  });
+
+  it('mantém o checkpoint válido após reconciliação de relógio e injeta summary.md do episódio ativo no Context Pack', async () => {
+    const ctx = await setupActiveCampaign();
+    await orch.playNarratorTurn(ctx.id, 'Investigo os dutos do laboratório.', () => {});
+    await orch.runScm(ctx.id);
+
+    // Simula o Timekeeper assíncrono alterando metadados de relógio em turnos anteriores ao checkpoint
+    const transcript = await store.getTranscript(ctx.id, ctx.seasonId, ctx.arcId, ctx.episodeId);
+    const mutated = transcript.map((t) =>
+      t.role === 'narrator'
+        ? { ...t, clockProvisional: false, inWorldClock: '14/03/2026 (Dia 1) · 10:15', clockReason: 'Keeper reconciliou' }
+        : t
+    );
+    await store.replaceTranscript(ctx.id, ctx.seasonId, ctx.arcId, ctx.episodeId, mutated);
+
+    // Novo turno + novo checkpoint NÃO devem falhar por digest incompatível
+    await orch.playNarratorTurn(ctx.id, 'Volto para a sala de jantar.', () => {});
+    const res = await orch.runScm(ctx.id);
+    expect(res.output.summaryMarkdown.length).toBeGreaterThan(0);
+
+    // Context Pack do episódio em andamento deve incluir o resumo do checkpoint ativo
+    const pack = await orch.getActiveContextPack(ctx.id);
+    expect(pack.contextText).toContain('Resumo do Que Já Aconteceu Neste Episódio (Checkpoint SCM — Episódio em Andamento)');
+  });
+
+  it('gera crônica hierárquica (Resumo do Arco -> Compacto em Tópicos -> Resumo da Season) no Context Pack', async () => {
+    const ctx = await setupActiveCampaign();
+    // Planeja Season 2 (inativa) para testar a transição Season 1 -> Season 2
+    const s2 = await orch.planNewSeason(ctx.id, {
+      title: 'Season 2',
+      premise: 'Continuação da história.',
+      plotSeeds: [],
+      activate: false,
+    });
+
+    // Garante que Season 1 tenha 3 arcos para testar Arco 1 -> Arco 2 -> Arco 3 -> Season 2
+    const season1 = await store.getSeason(ctx.id, 'season_01');
+    const now = new Date().toISOString();
+    if (!season1.arcOrder.includes('arc_03')) {
+      await store.saveArc(ctx.id, {
+        id: 'arc_03',
+        seasonId: 'season_01',
+        number: 3,
+        title: 'Arco 3 — Desfecho',
+        objective: 'Encerrar a Season 1',
+        stakes: 'Altos',
+        connectedArcIds: ['arc_02'],
+        linkedSeedIds: [],
+        milestones: [{ id: 'ms_3_1', title: 'Clímax final', completed: false }],
+        episodeOrder: [],
+        directorNotes: '',
+        status: 'planned',
+        createdAt: now,
+        updatedAt: now,
+      });
+      season1.arcOrder = [...season1.arcOrder, 'arc_03'];
+      await store.saveSeason(ctx.id, season1);
+    }
+
+    // 1. Conclui Arco 1 (avançando para Arco 2)
+    let state = await store.getCampaignSnapshot(ctx.id);
+    for (let i = 0; i < 6 && state.meta.activeArcId === 'arc_01'; i++) {
+      await orch.playNarratorTurn(ctx.id, `Ação do Arco 1 turno ${i + 1}`, () => {});
+      state = (await orch.endEpisodeAndRunPipeline(ctx.id)).snapshot;
+    }
+    expect(state.meta.activeArcId).toBe('arc_02');
+    const arc1Summary = await store.getArcSummary(ctx.id, 'season_01', 'arc_01');
+    expect(arc1Summary.length).toBeGreaterThan(20);
+    expect(arc1Summary.length).toBeLessThanOrEqual(10000);
+
+    // No início do Arco 2, Narrator recebe o Resumo Completo do Arco 1 (e NÃO episódios soltos do Arco 1)
+    const packArc2 = await orch.getActiveContextPack(ctx.id);
+    expect(packArc2.contextText).toContain('Resumo Completo do Arco Anterior (SCM)');
+    expect(packArc2.contextText).not.toContain('Passado Canônico (Episódios Anteriores do Arco Atual — SCM)');
+
+    // 2. Conclui Arco 2 (avançando para Arco 3) -> deve compactar Arco 1 em bullet points!
+    for (let i = 0; i < 6 && state.meta.activeArcId === 'arc_02'; i++) {
+      await orch.playNarratorTurn(ctx.id, `Ação do Arco 2 turno ${i + 1}`, () => {});
+      state = (await orch.endEpisodeAndRunPipeline(ctx.id)).snapshot;
+    }
+    expect(state.meta.activeArcId).toBe('arc_03');
+    const arc1Compact = await store.getArcCompactSummary(ctx.id, 'season_01', 'arc_01');
+    const arc2Summary = await store.getArcSummary(ctx.id, 'season_01', 'arc_02');
+    expect(arc1Compact.length).toBeGreaterThan(20);
+    expect(arc1Compact.length).toBeLessThanOrEqual(3300);
+    expect(arc2Summary.length).toBeGreaterThan(20);
+
+    const packArc3 = await orch.getActiveContextPack(ctx.id);
+    expect(packArc3.contextText).toContain('Arcos Anteriores desta Temporada — Marcos em Tópicos com Datas (SCM)');
+    expect(packArc3.contextText).toContain('Resumo Completo do Arco Anterior (SCM)');
+
+    // 3. Conclui Arco 3 (encerrando Season 1 e ativando Season 2) -> gera Resumo Consolidado da Season 1!
+    for (let i = 0; i < 6 && state.meta.activeSeasonId === 'season_01'; i++) {
+      await orch.playNarratorTurn(ctx.id, `Ação do Arco 3 turno ${i + 1}`, () => {});
+      state = (await orch.endEpisodeAndRunPipeline(ctx.id)).snapshot;
+    }
+    expect(state.meta.activeSeasonId).toBe(s2.seasonId);
+    const season1Summary = await store.getSeasonSummary(ctx.id, 'season_01');
+    expect(season1Summary.length).toBeGreaterThan(20);
+    expect(season1Summary.length).toBeLessThanOrEqual(6200);
+
+    // Na Season 2, Narrator recebe APENAS o resumo consolidado da Season 1 (sem arcos/episódios soltos da Season 1!)
+    const packSeason2 = await orch.getActiveContextPack(ctx.id);
+    expect(packSeason2.contextText).toContain('Crônica de Temporadas Anteriores (Resumo Consolidado — SCM)');
+    expect(packSeason2.contextText).not.toContain('Resumo Completo do Arco Anterior (SCM)');
+    expect(packSeason2.contextText).not.toContain('Arcos Anteriores desta Temporada');
+  }, 20000);
 });

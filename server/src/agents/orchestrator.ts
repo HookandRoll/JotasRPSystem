@@ -67,7 +67,7 @@ import {
   buildScmSystemPrompt,
 } from './prompts.js';
 import { activateEpisode, matchExistingCharacter } from './seasonLifecycle.js';
-import { sceneSnapshot, recentSummaries } from '../storage/scene.js';
+import { sceneSnapshot, recentSummaries, loadNarrativeChronicle } from '../storage/scene.js';
 import { inside } from '../storage/campaignTransaction.js';
 import { buildNarratorContextPack, filterPrivate } from './contextBuilder.js';
 import { formatRollResultText } from '../rules/diceEngine.js';
@@ -530,11 +530,14 @@ export function parseNarratorDirectives(
     }
   }
 
-  // Strip any leftover duplicate/dangling directive tags OR accidentally echoed internal server stamps
+  // Normalize slightly mangled speaker/narrator tags from local LLMs (e.g. [[NARRado]], [[NPC:scott_summers_ciclope)])
   working = working
+    .replace(/\[\[\s*NARR[A-Z0-9a-zÀ-ÿ_-]{1,12}\s*(?:\]\]|\]\)|\)\]|\]|\))/gi, '[[NARRATOR]]')
+    .replace(/\[\[\s*NPC\s*:\s*([a-zA-Z0-9_\u00C0-\u00FF-]+)\s*(?:\]\)|\}\]|\]\}|\)\)|\)|\])(?!\])/gi, '[[NPC:$1]]')
     .replace(/<INTERNAL_STATE>[\s\S]*?(?:<\/INTERNAL_STATE>|$)/gi, '')
     .replace(/<COMBAT_(?:UPDATE|STATE)>[\s\S]*?(?:<\/COMBAT_(?:UPDATE|STATE)>|$)/gi, '')
-    .replace(/<\/?(?:SCENE_STATE|ROLL_REQUEST|INTERNAL_STATE|COMBAT_UPDATE|COMBAT_STATE)\b[^>]*>/gi, '')
+    .replace(/<(?:SCENE_DATE|SCENE_TIME|SCENE_CLOCK|TIME_STATE|WORLD_CLOCK)>[\s\S]*?(?:<\/(?:SCENE_DATE|SCENE_TIME|SCENE_CLOCK|TIME_STATE|WORLD_CLOCK)>|$)/gi, '')
+    .replace(/<\/?(?:SCENE_STATE|SCENE_DATE|SCENE_TIME|SCENE_CLOCK|TIME_STATE|WORLD_CLOCK|ROLL_REQUEST|INTERNAL_STATE|COMBAT_UPDATE|COMBAT_STATE)\b[^>]*>/gi, '')
     .replace(/^\s*\[(?:REL[ÓO]GIO F[ÍI]SICO ATUAL|SALA ATUAL EM FOCO|NOTA DE ESTILO)[^\]]*\]\s*$/gim, '')
     .replace(/\[(?:REL[ÓO]GIO F[ÍI]SICO ATUAL|SALA ATUAL EM FOCO|NOTA DE ESTILO)[^\]]*\]/gi, '')
     .replace(/\n{3,}/g, '\n\n')
@@ -608,6 +611,24 @@ function detectSpeakingCharacter(
 }
 
 export const KEEPER_CLOCK_BATCH_TURNS = 5;
+
+/**
+ * Stable SHA-256 digest of transcript entries for SCM checkpoints.
+ * Intentionally ignores volatile clock reconciliation metadata (`clockProvisional`, `inWorldClock`,
+ * `clockReason`, `elapsedMinutes`, `locationName`) so background Timekeeper updates NEVER invalidate
+ * an already-committed mid-episode SCM checkpoint.
+ */
+export function checkpointTranscriptDigest(entries: TranscriptEntry[]): string {
+  const canonical = entries.map((e) => ({
+    id: e.id,
+    role: e.role,
+    content: e.content,
+    speakerId: e.speakerId ?? null,
+    rollRequestId: e.rollRequest?.id ?? null,
+    rollResultId: e.rollResult?.id ?? null,
+  }));
+  return crypto.createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+}
 
 export class AgentOrchestrator {
   private readonly inFlightClockSync = new Set<string>();
@@ -1057,15 +1078,20 @@ export class AgentOrchestrator {
     if (!activeSeasonId || !activeArcId || !activeEpisodeId) {
       throw new Error('Nenhum episódio ativo nesta campanha.');
     }
-    const transcript = await this.store.getTranscript(campaignId, activeSeasonId, activeArcId, activeEpisodeId, 24);
-    const previousSummaries = await recentSummaries(this.store, campaignId, snapshot);
+    const [transcript, chronicle, activeEpisodeSummary] = await Promise.all([
+      this.store.getTranscript(campaignId, activeSeasonId, activeArcId, activeEpisodeId, 24),
+      loadNarrativeChronicle(this.store, campaignId, snapshot),
+      this.store.getEpisodeSummary(campaignId, activeSeasonId, activeArcId, activeEpisodeId),
+    ]);
     return buildNarratorContextPack(
       snapshot,
       activeSeasonId,
       activeArcId,
       activeEpisodeId,
       transcript,
-      previousSummaries
+      chronicle.recentEpisodesInArc,
+      activeEpisodeSummary,
+      chronicle
     );
   }
 
@@ -1108,15 +1134,20 @@ export class AgentOrchestrator {
       refreshedSnapshot.timeline = syncedOpenTimeline;
     }
     refreshedSnapshot.seasons[0].arcs[0].episodes[0] = episode;
-    const transcript = await this.store.getTranscript(campaignId, activeSeasonId, activeArcId, activeEpisodeId, 24);
-    const previousSummaries = await recentSummaries(this.store, campaignId, refreshedSnapshot);
+    const [transcript, chronicle, activeEpisodeSummary] = await Promise.all([
+      this.store.getTranscript(campaignId, activeSeasonId, activeArcId, activeEpisodeId, 24),
+      loadNarrativeChronicle(this.store, campaignId, refreshedSnapshot),
+      this.store.getEpisodeSummary(campaignId, activeSeasonId, activeArcId, activeEpisodeId),
+    ]);
     const contextPack = buildNarratorContextPack(
       refreshedSnapshot,
       activeSeasonId,
       activeArcId,
       activeEpisodeId,
       transcript,
-      previousSummaries
+      chronicle.recentEpisodesInArc,
+      activeEpisodeSummary,
+      chronicle
     );
 
     const openingCommand = buildEpisodeOpeningCommand(
@@ -1336,15 +1367,20 @@ export class AgentOrchestrator {
     onToken: (chunk: string) => void,
     redoInstruction?: string
   ): Promise<{ entry: TranscriptEntry; rollRequest: RollRequest | null }> {
-    const transcript = await this.store.getTranscript(campaignId, seasonId, arcId, episodeId, 24);
-    const previousSummaries = await recentSummaries(this.store, campaignId, snapshot);
+    const [transcript, chronicle, activeEpisodeSummary] = await Promise.all([
+      this.store.getTranscript(campaignId, seasonId, arcId, episodeId, 24),
+      loadNarrativeChronicle(this.store, campaignId, snapshot),
+      this.store.getEpisodeSummary(campaignId, seasonId, arcId, episodeId),
+    ]);
     const contextPack = buildNarratorContextPack(
       snapshot,
       seasonId,
       arcId,
       episodeId,
       transcript,
-      previousSummaries
+      chronicle.recentEpisodesInArc,
+      activeEpisodeSummary,
+      chronicle
     );
 
     const messages: ChatMessage[] = [
@@ -1398,6 +1434,30 @@ export class AgentOrchestrator {
       : '';
     const activeSceneMode = contextPack.episode.sceneMode ?? 'normal';
     const sceneModeDirective = SCENE_MODE_META[activeSceneMode].narratorDirective;
+    // Extract immutable physical traits of present NPCs (e.g. wheelchair/paraplegic, blind, ruby visor)
+    // and place them right inside <INTERNAL_STATE> (peak recency attention) with POSITIVE movement verbs!
+    const immutablePhysicalReminders: string[] = [];
+    for (const ch of snapshot.characters) {
+      const combined = `${ch.appearance ?? ''} ${ch.weaknesses ?? ''}`;
+      if (/parapl[eé]gic|cadeira de rodas/i.test(combined)) {
+        immutablePhysicalReminders.push(
+          `${ch.name}: paraplégico em cadeira de rodas motorizada — para se mover, virar ou encerrar uma cena, ele GIRA, RECUA ou AVANÇA a cadeira (JAMAIS se levanta, fica de pé ou caminha).`
+        );
+      } else if (/\bceg[oa]\b|cegueira/i.test(combined)) {
+        immutablePhysicalReminders.push(
+          `${ch.name}: pessoa cega — orienta-se por som, tato e outros sentidos (JAMAIS lê textos visuais comuns nem troca olhares visuais).`
+        );
+      }
+      if (/visor.*quartzo|óculos.*quartzo|rajadas? ópticas?.*incontrol/i.test(combined)) {
+        immutablePhysicalReminders.push(
+          `${ch.name}: usa sempre óculos ou visor de quartzo-rubi protegendo os olhos.`
+        );
+      }
+    }
+    const physicalTraitsBlock =
+      immutablePhysicalReminders.length > 0
+        ? `Traços físicos imutáveis em cena (OBRIGATÓRIO):\n- ${immutablePhysicalReminders.slice(0, 4).join('\n- ')}`
+        : '';
     const currentTrackers = contextPack.episode.combatTrackers ?? [];
     const combatReminderBlock =
       activeSceneMode !== 'normal' || currentTrackers.length > 0
@@ -1420,8 +1480,9 @@ export class AgentOrchestrator {
       `Relógio oficial: ${liveClock.currentInWorldDate}${liveClock.clockProvisional ? ' (provisório)' : ''} | Luz natural real: ${daylightDesc}`,
       `Local: ${liveClock.currentLocationName} | Janela do Episódio: até ${contextPack.episode.timeframe.endLimit} (restam ${formatDeltaLabel(liveAvail)} no recorte do episódio — NÃO confunda o fim da janela do episódio com pôr do sol ou fim do dia!)${roomDetailLine}${manualClockOverrideLine}${redoGuidanceBlock}`,
       `Status de Cena Ativo: ${sceneModeDirective}`,
+      physicalTraitsBlock,
       combatReminderBlock,
-      `Lembrete de cena (Author's Note): Obedeça rigorosamente o Status de Cena acima. Escreva diálogo natural e direto, fiel à voz, traços físicos permanentes e interesses de cada NPC (com atrito real quando couber). Use detalhes físicos concretos, corte seco após a ação/fala sem moral filosófica nem metáforas clichê, respeite a data/horário oficiais (nunca chame eventos de 2-3 dias atrás de "ontem") e informe "timeCategory" no <SCENE_STATE>.`,
+      `Lembrete de cena (Author's Note): Narre SEMPRE em 2ª pessoa ("você") e obedeça o Status de Cena acima. Abra direto na ação, som ou fala (PROIBIDO abrir com "O silêncio da mansão é interrompido...", "O silêncio que se segue...", "O peso de...", "A tensão é palpável" ou "Não era apenas X, era Y"). Conduza os beats do episódio com ritmo firme — PROIBIDO inventar ameaças paralelas repetitivas, esfriar conflitos cedo, mandar o protagonista ir dormir ou fazer NPCs saírem no meio do atrito. Em treinos e lutas, narre impacto físico e técnica crua sem puxar socos. Fiel à voz, traços físicos permanentes e 6 eixos de cada NPC. CORTE SECO após a última fala/ação: PROIBIDO resumo filosófico ou menu "O que você faz? A, B ou C?". Use tags limpas [[NARRATOR]] e [[NPC:id_exato]] e informe "timeCategory" no <SCENE_STATE>.`,
       `REGRA INTERNA: NUNCA imprima, copie ou ecoe <INTERNAL_STATE> nem linhas de relógio/status do servidor na sua resposta visível.`,
       `</INTERNAL_STATE>`,
     ]
@@ -2018,9 +2079,14 @@ export class AgentOrchestrator {
       relationTotals?: Record<string, EpisodeRelationDeltaTotals>;
     };
     const saved = await this.store.readRecord<Cursor>(campaignId, 'checkpoints', key);
-    const digest = (offset: number) => crypto.createHash('sha256')
+    const digest = (offset: number) => checkpointTranscriptDigest(transcript.slice(0, offset));
+    const legacyDigest = (offset: number) => crypto.createHash('sha256')
       .update(JSON.stringify(transcript.slice(0, offset))).digest('hex');
-    if (saved && (saved.offset > transcript.length || digest(saved.offset) !== saved.digest)) {
+    if (
+      saved &&
+      (saved.offset > transcript.length ||
+        (digest(saved.offset) !== saved.digest && legacyDigest(saved.offset) !== saved.digest))
+    ) {
       throw new Error('A transcrição anterior ao checkpoint mudou. Confira o histórico antes de aplicar novos efeitos.');
     }
     const stats = { updatedCharacters: 0, updatedLocations: 0, updatedRelations: 0 };
@@ -2091,9 +2157,20 @@ export class AgentOrchestrator {
       );
 
       if (prior && settings.agents.scm.provider === 'mock') output.summaryMarkdown = prior + '\n' + output.summaryMarkdown;
+      const rosterChars = await this.store.listCharacters(campaignId);
+      const canonicalRelId = (rawId: string) => {
+        if (rawId === 'player') return 'player';
+        const matched = matchExistingCharacter(rosterChars, rawId);
+        return matched?.id ?? slugifyId(rawId, 'npc');
+      };
+      const normalizedRelUpserts = output.relationUpserts.map((r) => ({
+        ...r,
+        fromId: canonicalRelId(r.fromId),
+        toId: canonicalRelId(r.toId),
+      }));
       output = {
         ...output,
-        relationUpserts: clampScmRelationUpsertsForEpisode(output.relationUpserts, relationTotals),
+        relationUpserts: clampScmRelationUpsertsForEpisode(normalizedRelUpserts, relationTotals),
       };
       const changes = await this.store.applyScmUpdates(
         campaignId,
@@ -2103,10 +2180,8 @@ export class AgentOrchestrator {
         output
       );
 
-      for (const cu of output.characterUpserts) {
-        if (cu.addMemories.length > 0) {
-          touchedMemoryCharIds.add(slugifyId(cu.id || cu.name, 'npc'));
-        }
+      for (const touchedId of changes.touchedMemoryCharIds) {
+        touchedMemoryCharIds.add(touchedId);
       }
 
       stats.updatedCharacters += changes.updatedCharacters;
@@ -2343,6 +2418,301 @@ export class AgentOrchestrator {
         });
       }
     }
+  }
+
+  // =============================================
+  // 5B. Hierarchical Chronicle Generators (Arc Summary -> Compact Arc Bullets -> Season Summary)
+  // =============================================
+  async generateArcSummary(
+    campaignId: string,
+    seasonId: string,
+    arcId: string
+  ): Promise<string> {
+    if (!inside(this.store.campaignDir(campaignId))) {
+      return this.store.transact(campaignId, () => this.generateArcSummary(campaignId, seasonId, arcId));
+    }
+    const [settings, season, arc, meta, player] = await Promise.all([
+      this.store.getSettings(),
+      this.store.getSeason(campaignId, seasonId),
+      this.store.getArc(campaignId, seasonId, arcId),
+      this.store.getCampaignMeta(campaignId),
+      this.store.getPlayer(campaignId),
+    ]);
+
+    const episodeBlocks: string[] = [];
+    for (const epId of arc.episodeOrder) {
+      const ep = await this.store.getEpisode(campaignId, seasonId, arcId, epId);
+      const sum = (await this.store.getEpisodeSummary(campaignId, seasonId, arcId, epId)).trim();
+      if (!sum) continue;
+      episodeBlocks.push(
+        `=== Episódio ${ep.number}: ${ep.title} (${ep.timeframe.startTime} → ${ep.timeframe.endLimit}) ===\n${sum}`
+      );
+    }
+    if (episodeBlocks.length === 0) return '';
+
+    const ArcSummarySchema = z.object({ summaryMarkdown: z.string().min(1) });
+    const buildFallback = () => {
+      const combined = episodeBlocks
+        .map((b) => b.slice(0, Math.max(600, Math.floor(9000 / Math.max(1, episodeBlocks.length)))))
+        .join('\n\n');
+      return {
+        summaryMarkdown: `## Resumo do Arco ${arc.number} — ${arc.title}\n\n${combined}`.slice(0, 9800),
+      };
+    };
+
+    const perEpBudget = Math.max(450, Math.floor(8200 / Math.max(1, episodeBlocks.length)));
+    const sysPrompt = [
+      `Você é o SCM (Summary & Character Master) consolidando o RESUMO COMPLETO DE UM ARCO CONCLUÍDO para a memória canônica do Narrator.`,
+      `Regras obrigatórias:`,
+      `- Escreva em português do Brasil (pt-BR), de forma clara, factual, cronológica e densa (sem floreios vazios nem spoilers de arcos futuros!).`,
+      `- LIMITE RIGOROSO DE TAMANHO: entre 6.500 e 8.800 caracteres no total (teto máximo absoluto: 9.500 caracteres; média de ~${perEpBudget} caracteres por episódio). Seja conciso nos primeiros episódios para GARANTIR que os últimos episódios e o desfecho do arco entrem inteiros e completos.`,
+      `- DATAS ABSOLUTAS OBRIGATÓRIAS: organize o resumo por blocos/tópicos datados no formato **[Dia X · DD/MM/AAAA]** (ou intervalo de datas). PROIBIDO usar "ontem", "hoje", "amanhã" ou "na véspera".`,
+      `- Preservação canônica: registre todas as viradas importantes, combates/ferimentos reais, evoluções de poder, mudanças de relação/alianças/rupturas, promessas feitas, pistas descobertas e pendências que ficaram abertas ao final do arco.`,
+      `- FOG-OF-WAR: narre APENAS o que os personagens/protagonista viveram, descobriram ou testemunharam — NUNCA revele identidades de vilões ocultos ou segredos que ainda não foram descobertos na trama.`,
+      `Responda APENAS JSON válido: { "summaryMarkdown": string }`,
+    ].join('\n');
+
+    const userPrompt = [
+      `Campanha: ${meta.name} | Protagonista: ${player.name}`,
+      `Season ${season.number}: ${season.title}`,
+      `Arco ${arc.number}: ${arc.title}`,
+      `Objetivo do Arco: ${arc.objective}`,
+      `Resumos individuais dos ${episodeBlocks.length} episódio(s) deste Arco:`,
+      episodeBlocks.join('\n\n---\n\n'),
+    ].join('\n\n');
+
+    let summary = '';
+    try {
+      const res = await completeStructuredJson(
+        settings.agents.scm,
+        [
+          { role: 'system', content: sysPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+        ArcSummarySchema,
+        buildFallback
+      );
+      summary = res.summaryMarkdown.trim();
+      if (summary.length > 10000 && settings.agents.scm.provider !== 'mock') {
+        const tightenRes = await completeStructuredJson(
+          settings.agents.scm,
+          [
+            {
+              role: 'system',
+              content: `Você é o SCM enxugando um resumo de Arco que passou de 10.000 caracteres. Reescreva preservando TODOS os dias/episódios (do início ao desfecho final!) e todas as datas absolutas [Dia X · DD/MM/AAAA], ficando estritamente entre 7.500 e 9.300 caracteres. Responda APENAS JSON válido: { "summaryMarkdown": string }`,
+            },
+            { role: 'user', content: summary },
+          ],
+          ArcSummarySchema,
+          () => ({ summaryMarkdown: summary.slice(0, 9800) })
+        );
+        summary = tightenRes.summaryMarkdown.trim();
+      }
+      if (summary.length > 10000) {
+        const cut = summary.slice(0, 9950);
+        const lastBreak = Math.max(cut.lastIndexOf('\n'), cut.lastIndexOf('. '));
+        summary = (lastBreak > 7000 ? cut.slice(0, lastBreak + 1) : cut).trim();
+      }
+    } catch {
+      summary = buildFallback().summaryMarkdown;
+    }
+
+    await this.store.saveArcSummary(campaignId, seasonId, arcId, summary);
+    return summary;
+  }
+
+  async compactArcSummaryToBullets(
+    campaignId: string,
+    seasonId: string,
+    arcId: string
+  ): Promise<string> {
+    if (!inside(this.store.campaignDir(campaignId))) {
+      return this.store.transact(campaignId, () => this.compactArcSummaryToBullets(campaignId, seasonId, arcId));
+    }
+    const [settings, season, arc, meta, player] = await Promise.all([
+      this.store.getSettings(),
+      this.store.getSeason(campaignId, seasonId),
+      this.store.getArc(campaignId, seasonId, arcId),
+      this.store.getCampaignMeta(campaignId),
+      this.store.getPlayer(campaignId),
+    ]);
+
+    let fullSummary = (await this.store.getArcSummary(campaignId, seasonId, arcId)).trim();
+    if (!fullSummary) {
+      fullSummary = await this.generateArcSummary(campaignId, seasonId, arcId);
+    }
+    if (!fullSummary) return '';
+
+    const CompactSchema = z.object({ summaryMarkdown: z.string().min(1) });
+    const buildFallback = () => {
+      const lines = fullSummary
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0 && !l.startsWith('#'))
+        .slice(0, 14)
+        .map((l) => (l.startsWith('-') || l.startsWith('•') ? l : `- ${l}`));
+      return {
+        summaryMarkdown: `### Arco ${arc.number} — ${arc.title} (Marcos Principais)\n${lines.join('\n')}`.slice(0, 3200),
+      };
+    };
+
+    const sysPrompt = [
+      `Você é o SCM compactando o resumo de um Arco MAIS ANTIGO (já superado por um arco mais recente na mesma Season) em BULLET POINTS COM DATAS.`,
+      `Regras obrigatórias:`,
+      `- Formato estrito: lista enxuta de bullet points objetivos em pt-BR, cada tópico começando com a data absoluta no formato \`- [Dia X · DD/MM/AAAA]\` (ou \`- [Dias X–Y · DD/MM–DD/MM/AAAA]\`).`,
+      `- LIMITE DE TAMANHO: entre 1.500 e 3.000 caracteres (NUNCA ultrapasse 3.200 caracteres!).`,
+      `- Mantenha apenas os marcos estruturais permanentes: grandes eventos, viradas de relação, aliados/inimigos definidos, descobertas-chave e consequências ainda vivas. Corte micro-detalhes de rotina.`,
+      `- PROIBIDO usar "ontem/hoje/amanhã" e PROIBIDO vazar segredos ainda não descobertos.`,
+      `Responda APENAS JSON válido: { "summaryMarkdown": string }`,
+    ].join('\n');
+
+    const userPrompt = [
+      `Campanha: ${meta.name} | Protagonista: ${player.name} | Season ${season.number}`,
+      `Arco ${arc.number}: ${arc.title}`,
+      `Resumo completo do Arco para compactar em bullet points com datas:`,
+      fullSummary,
+    ].join('\n\n');
+
+    let compact = '';
+    try {
+      const res = await completeStructuredJson(
+        settings.agents.scm,
+        [
+          { role: 'system', content: sysPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+        CompactSchema,
+        buildFallback
+      );
+      compact = res.summaryMarkdown.trim();
+      if (compact.length > 3300 && settings.agents.scm.provider !== 'mock') {
+        const tightenRes = await completeStructuredJson(
+          settings.agents.scm,
+          [
+            {
+              role: 'system',
+              content: `Você é o SCM enxugando bullet points de Arco para caber em 2.000–3.000 caracteres, mantendo TODOS os dias/datas e o desfecho. Responda APENAS JSON válido: { "summaryMarkdown": string }`,
+            },
+            { role: 'user', content: compact },
+          ],
+          CompactSchema,
+          () => ({ summaryMarkdown: compact.slice(0, 3200) })
+        );
+        compact = tightenRes.summaryMarkdown.trim();
+      }
+      if (compact.length > 3300) {
+        const cut = compact.slice(0, 3280);
+        const lastBreak = Math.max(cut.lastIndexOf('\n'), cut.lastIndexOf('. '));
+        compact = (lastBreak > 2000 ? cut.slice(0, lastBreak + 1) : cut).trim();
+      }
+    } catch {
+      compact = buildFallback().summaryMarkdown;
+    }
+
+    await this.store.saveArcCompactSummary(campaignId, seasonId, arcId, compact);
+    return compact;
+  }
+
+  async generateSeasonSummary(
+    campaignId: string,
+    seasonId: string
+  ): Promise<string> {
+    if (!inside(this.store.campaignDir(campaignId))) {
+      return this.store.transact(campaignId, () => this.generateSeasonSummary(campaignId, seasonId));
+    }
+    const [settings, season, meta, player] = await Promise.all([
+      this.store.getSettings(),
+      this.store.getSeason(campaignId, seasonId),
+      this.store.getCampaignMeta(campaignId),
+      this.store.getPlayer(campaignId),
+    ]);
+
+    const arcBlocks: string[] = [];
+    for (const arcId of season.arcOrder) {
+      const arc = await this.store.getArc(campaignId, seasonId, arcId);
+      const full = (await this.store.getArcSummary(campaignId, seasonId, arcId)).trim();
+      const compact = (await this.store.getArcCompactSummary(campaignId, seasonId, arcId)).trim();
+      const body = full || compact;
+      if (body) {
+        arcBlocks.push(`=== Arco ${arc.number}: ${arc.title} ===\n${body}`);
+      } else {
+        const epParts: string[] = [];
+        for (const epId of arc.episodeOrder) {
+          const ep = await this.store.getEpisode(campaignId, seasonId, arcId, epId);
+          const s = (await this.store.getEpisodeSummary(campaignId, seasonId, arcId, epId)).trim();
+          if (s) epParts.push(`Ep ${ep.number} (${ep.title}): ${s.slice(0, 1500)}`);
+        }
+        if (epParts.length > 0) {
+          arcBlocks.push(`=== Arco ${arc.number}: ${arc.title} ===\n${epParts.join('\n')}`);
+        }
+      }
+    }
+    if (arcBlocks.length === 0) return '';
+
+    const SeasonSummarySchema = z.object({ summaryMarkdown: z.string().min(1) });
+    const buildFallback = () => ({
+      summaryMarkdown: `## Resumo da Season ${season.number} — ${season.title}\n\n${arcBlocks
+        .map((b) => b.slice(0, Math.max(800, Math.floor(5500 / Math.max(1, arcBlocks.length)))))
+        .join('\n\n')}`.slice(0, 6000),
+    });
+
+    const sysPrompt = [
+      `Você é o SCM gerando o RESUMO CONSOLIDADO FINAL DE UMA TEMPORADA (SEASON) CONCLUÍDA.`,
+      `Este será o ÚNICO resumo desta Temporada enviado ao Narrator nas Temporadas seguintes (substituindo todos os resumos individuais de arcos e episódios).`,
+      `Regras obrigatórias:`,
+      `- Escreva em português do Brasil (pt-BR), cronológico, factual e marcante, com datas absolutas ([Dias X–Y · DD/MM–DD/MM/AAAA]).`,
+      `- LIMITE DE TAMANHO: entre 3.500 e 6.000 caracteres (NUNCA ultrapasse 6.200 caracteres!).`,
+      `- Registre: jornada e evolução do protagonista, desfecho de cada arco principal, destinos de vilões/aliados (mortes, capturas, alianças, rupturas), grandes mudanças no status quo do mundo e ganchos deixados para a próxima Season.`,
+      `- PROIBIDO usar "ontem/hoje/amanhã" e PROIBIDO vazar segredos ainda não revelados aos personagens.`,
+      `Responda APENAS JSON válido: { "summaryMarkdown": string }`,
+    ].join('\n');
+
+    const userPrompt = [
+      `Campanha: ${meta.name} | Protagonista: ${player.name}`,
+      `Season ${season.number}: ${season.title}`,
+      `End Goal da Season: ${season.endGoal}`,
+      `Resumos dos Arcos desta Season:`,
+      arcBlocks.join('\n\n---\n\n'),
+    ].join('\n\n');
+
+    let summary = '';
+    try {
+      const res = await completeStructuredJson(
+        settings.agents.scm,
+        [
+          { role: 'system', content: sysPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+        SeasonSummarySchema,
+        buildFallback
+      );
+      summary = res.summaryMarkdown.trim();
+      if (summary.length > 6200 && settings.agents.scm.provider !== 'mock') {
+        const tightenRes = await completeStructuredJson(
+          settings.agents.scm,
+          [
+            {
+              role: 'system',
+              content: `Você é o SCM enxugando um resumo consolidado de Season para caber estritamente entre 4.000 e 5.800 caracteres, preservando TODOS os arcos e o desfecho da temporada com datas absolutas. Responda APENAS JSON válido: { "summaryMarkdown": string }`,
+            },
+            { role: 'user', content: summary },
+          ],
+          SeasonSummarySchema,
+          () => ({ summaryMarkdown: summary.slice(0, 6100) })
+        );
+        summary = tightenRes.summaryMarkdown.trim();
+      }
+      if (summary.length > 6200) {
+        const cut = summary.slice(0, 6180);
+        const lastBreak = Math.max(cut.lastIndexOf('\n'), cut.lastIndexOf('. '));
+        summary = (lastBreak > 4000 ? cut.slice(0, lastBreak + 1) : cut).trim();
+      }
+    } catch {
+      summary = buildFallback().summaryMarkdown;
+    }
+
+    await this.store.saveSeasonSummary(campaignId, seasonId, summary);
+    return summary;
   }
 
   // =============================================
@@ -2715,6 +3085,15 @@ export class AgentOrchestrator {
 
     if (shouldAdvanceArc && arcIndex === seasonEntry.arcs.length - 1) {
       await this.store.saveArc(campaignId, { ...currentArc, status: 'completed' });
+      // Generate final Arc summary, compact older arcs, and consolidate the entire Season into 1 Season summary
+      await this.generateArcSummary(campaignId, activeSeasonId, activeArcId);
+      for (let prevIdx = 0; prevIdx < arcIndex; prevIdx++) {
+        const prevArc = seasonEntry.arcs[prevIdx].arc;
+        if (prevArc.status === 'completed' && !(await this.store.getArcCompactSummary(campaignId, activeSeasonId, prevArc.id)).trim()) {
+          await this.compactArcSummaryToBullets(campaignId, activeSeasonId, prevArc.id);
+        }
+      }
+      const seasonSummaryText = await this.generateSeasonSummary(campaignId, activeSeasonId);
       const completed = await this.store.getSeason(campaignId, activeSeasonId);
       await this.store.saveSeason(campaignId, { ...completed, status: 'completed' });
       const planned = updatedSnapshot.seasons.find(s =>
@@ -2729,7 +3108,7 @@ export class AgentOrchestrator {
         const next = nextArc?.episodes.find(e => e.status !== 'completed');
         if (!nextArc || !next) throw new Error('Temporada sem episódio de abertura.');
         const regen = await this.runWorldStateRegenerator(campaignId, {
-          trigger: 'between_seasons', recentOutcomeSummary: scmRes.output.summaryMarkdown,
+          trigger: 'between_seasons', recentOutcomeSummary: seasonSummaryText || scmRes.output.summaryMarkdown,
         });
         steps.push({ agent: 'keeper', status: 'ok', summary: regen.report.headline });
         nextEpisodeId = next.id;
@@ -2737,8 +3116,8 @@ export class AgentOrchestrator {
         await activateEpisode(this.store, campaignId, planned.season.id, nextArcId, nextEpisodeId);
       }
       steps.push({ agent: 'gmd', status: 'ok', summary: planned
-        ? `Temporada concluída. Próxima temporada — ${planned.season.title}.`
-        : 'Temporada concluída. A campanha está pronta para o próximo planejamento.' });
+        ? `Temporada concluída (resumo consolidado gerado). Próxima temporada — ${planned.season.title}.`
+        : 'Temporada concluída (resumo consolidado gerado). A campanha está pronta para o próximo planejamento.' });
       return { steps, nextEpisodeId, nextArcId, snapshot: await this.store.getCampaignSnapshot(campaignId) };
     }
 
@@ -2746,6 +3125,21 @@ export class AgentOrchestrator {
     if (shouldAdvanceArc && arcIndex + 1 < seasonEntry.arcs.length) {
       currentArc.status = 'completed';
       await this.store.saveArc(campaignId, currentArc);
+
+      // Hierarchical Chronicle:
+      // 1) Generate full dated summary (~10k chars) for the newly finished Arc
+      // 2) Compact any earlier completed Arcs in this Season into shorter dated bullet points (~3k chars)
+      const finishedArcSummary = await this.generateArcSummary(campaignId, activeSeasonId, activeArcId);
+      for (let prevIdx = 0; prevIdx < arcIndex; prevIdx++) {
+        const prevArc = seasonEntry.arcs[prevIdx].arc;
+        if (prevArc.status === 'completed' && !(await this.store.getArcCompactSummary(campaignId, activeSeasonId, prevArc.id)).trim()) {
+          await this.compactArcSummaryToBullets(campaignId, activeSeasonId, prevArc.id);
+        }
+      }
+      if (finishedArcSummary && steps[0]) {
+        steps[0].summary += ` | Resumo do Arco ${currentArc.number} consolidado (${finishedArcSummary.length} chars).`;
+      }
+
       const nextArc = await this.store.getArc(campaignId, activeSeasonId, seasonEntry.arcs[arcIndex + 1].arc.id);
       nextArc.status = 'active';
 
