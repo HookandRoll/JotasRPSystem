@@ -3,8 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  BUILTIN_RULE_SYSTEMS,
   computeLiteDnDRollModifier,
   createDefaultPlayerSheet,
+  findLiteDnDAttributeKey,
+  getLiteDnDConstitution,
   getLiteDnDAttackDamage,
   getLiteDnDEnemyStats,
   LiteDnDPlayerSheetSchema,
@@ -14,6 +17,7 @@ import {
 } from '@rps/shared';
 import { FileMemoryStore } from '../src/storage/fileStore.js';
 import { AgentOrchestrator, applyCombatUpdateToTrackers } from '../src/agents/orchestrator.js';
+import { spendPlayerXp } from '../src/rules/xpEngine.js';
 import { RollSession } from '../src/rules/rollSession.js';
 import { buildNarratorContextPack } from '../src/agents/contextBuilder.js';
 import { formatLiteDnDCombatForNarrator, resolveLiteDnDCombatTurn } from '../src/rules/liteDnDCombatEngine.js';
@@ -123,6 +127,34 @@ describe('LiteDnD · regras compartilhadas', () => {
     const count = (level: number) => getLiteDnDAttackDamage(makePlayer({ level, weaponDamage: '2d6+1' }), 'FOR');
     expect(count(4)).toEqual({ count: 2, sides: 6, bonus: 3 });
     expect([5, 11, 17].map((l) => count(l).count)).toEqual([4, 6, 8]);
+  });
+
+  it.each([
+    [{ FOR: 16, DES: 12, CON: 14 }, ['FOR', 'DES', 'CON']],
+    [{ STR: 16, DEX: 12, CON: 14 }, ['STR', 'DEX', 'CON']],
+    [{ Força: 16, Destreza: 12, Constituição: 14 }, ['Força', 'Destreza', 'Constituição']],
+    [{ Strength: 16, Agilidade: 12, Vigor: 14 }, ['Strength', 'Agilidade', 'Vigor']],
+    [{ Mente: 16, Conhecimento: 12, Formação: 14 }, [undefined, undefined, undefined]],
+  ])('reconhece os atributos físicos de %j', (attributes, expected) => {
+    const found = (['strength', 'dexterity', 'constitution'] as const).map((name) =>
+      findLiteDnDAttributeKey(attributes as Record<string, number>, name)
+    );
+    expect(found).toEqual(expected);
+  });
+
+  it('cura e subida de nível usam a constituição de um sistema customizado', () => {
+    const player = makePlayer({ attributes: { Força: 10, Destreza: 10, Constituição: 18 }, hp: { current: 1, max: 40 }, xp: 300 });
+    expect(getLiteDnDConstitution(player.attributes)).toBe(18);
+    const heal = resolveLiteDnDCombatTurn({
+      player,
+      trackers: [],
+      roll: makeRoll({ combatAction: 'heal', total: 10, dc: 10 }),
+      rng: sequence([1]),
+    });
+    expect(heal.resolution).toMatchObject({ effectFormula: '1d8+5', healedHp: 6 });
+    const system = BUILTIN_RULE_SYSTEMS.find((s) => s.id === 'lite_dnd')!;
+    const leveled = spendPlayerXp(player, system, { kind: 'level_up' }).player as LiteDnDPlayerSheet;
+    expect(leveled.hp.max).toBe(50);
   });
 
   it('fichas antigas sem dano de arma recebem 1d8 e fórmulas inválidas são recusadas', () => {

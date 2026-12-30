@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import {
   computeLiteDnDRollModifier,
+  findLiteDnDAttributeKey,
   formatDiceSpec,
   getLiteDnDAttackDamage,
   getLiteDnDEnemyStats,
@@ -136,17 +137,20 @@ export function DiceRollerPanel({
     setCombatAction(nextAction);
     if (nextAction !== 'attack') setAreaAttack(false);
     if (player.system === 'lite_dnd') {
-      const score = (key: string): number => player.attributes[key] ?? 0;
-      const preset: Record<CombatActionKind, { attribute: string; reason: string }> = {
+      const strength = findLiteDnDAttributeKey(player.attributes, 'strength');
+      const dexterity = findLiteDnDAttributeKey(player.attributes, 'dexterity');
+      const score = (key: string | undefined): number => (key === undefined ? 0 : player.attributes[key]);
+      const preset: Record<CombatActionKind, { attribute: string | undefined; reason: string }> = {
         attack: {
-          attribute: score('DES') > score('FOR') ? 'DES' : 'FOR',
+          attribute: score(dexterity) > score(strength) ? dexterity : strength,
           reason: selectedTarget ? `Ataque contra ${selectedTarget.name}` : 'Ataque em Combate',
         },
-        heal: { attribute: 'CON', reason: 'Recuperar o fôlego' },
-        defend: { attribute: 'DES', reason: 'Defesa / Esquiva' },
+        heal: { attribute: findLiteDnDAttributeKey(player.attributes, 'constitution'), reason: 'Recuperar o fôlego' },
+        defend: { attribute: dexterity, reason: 'Defesa / Esquiva' },
         none: { attribute: dndAttr, reason: 'Teste de Ação' },
       };
-      if (preset[nextAction].attribute in player.attributes) setDndAttr(preset[nextAction].attribute);
+      const { attribute } = preset[nextAction];
+      if (attribute !== undefined) setDndAttr(attribute);
       setDndSkill('');
       if (!pendingRequest) setReason(preset[nextAction].reason);
       return;
@@ -217,7 +221,7 @@ export function DiceRollerPanel({
       setDndAdvantage(pendingRequest.advantage ?? 'normal');
       setDndDc(pendingRequest.dc ? String(pendingRequest.dc) : '');
       setDndFormula('');
-      const requestsAttack = /ataque|atac|golpe(ar|ie)|acertar/i.test(pendingRequest.reason);
+      const requestsAttack = /ataque|atac|golpe(ar|ie)|acertar|atirar|disparar|flechada/i.test(pendingRequest.reason);
       setCombatAction(requestsAttack && aliveTrackers.length > 0 ? 'attack' : 'none');
     } else if (pendingRequest.system === 'hero_world_yze' && player.system === 'hero_world_yze') {
       if (pendingRequest.attribute && pendingRequest.attribute in player.attributes) {
@@ -242,7 +246,7 @@ export function DiceRollerPanel({
       setYzeHeroSpend(0);
       setSelectedStunts([]);
     }
-  }, [pendingRequest, player]);
+  }, [pendingRequest?.id, player.system]);
 
   useEffect(() => {
     if (!stagedRoll) {

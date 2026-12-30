@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import {
   formatDiceSpec,
   getLiteDnDAttackDamage,
+  getLiteDnDConstitution,
   getLiteDnDEnemyStats,
   liteDnDModifier,
   LITE_DND_DEFEND_AC_BONUS,
@@ -105,7 +106,7 @@ export function resolveLiteDnDCombatTurn({
       });
     }
   } else if (action === 'heal' && !roll.isCriticalFailure && (critical || roll.total >= (roll.dc ?? LITE_DND_HEAL_DC))) {
-    const bonus = Math.max(0, liteDnDModifier(player.attributes['CON'] ?? 10)) + player.level;
+    const bonus = Math.max(0, liteDnDModifier(getLiteDnDConstitution(player.attributes))) + player.level;
     effect = rollDamage({ count: 1, sides: 8, bonus }, critical, rng);
     healedHp = Math.min(Math.max(0, player.hp.max - hpBefore), effect.total);
   }

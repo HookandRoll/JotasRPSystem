@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import {
+  getLiteDnDConstitution,
   getNextDnDLevelThreshold,
   getYzeAttributeUpgradeCost,
   getYzePowerUpgradeCost,
@@ -290,7 +291,7 @@ export function spendPlayerXp(
       throw new Error(`XP insuficiente para o Nível ${next.level + 1} (precisa de ${threshold} XP, atual: ${progressXp} XP).`);
     }
     const nextLevel = next.level + 1;
-    const conScore = next.attributes['CON'] ?? 10;
+    const conScore = getLiteDnDConstitution(next.attributes);
     const hpGain = action.hpGain ?? liteDnDHpGainPerLevel(conScore);
     next.level = nextLevel;
     next.hp = { current: next.hp.current + hpGain, max: next.hp.max + hpGain };

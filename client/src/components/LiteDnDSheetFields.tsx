@@ -1,5 +1,6 @@
 import {
   DND_LEVEL_XP_THRESHOLDS,
+  getLiteDnDConstitution,
   LITE_DND_WEAPON_DICE,
   liteDnDProficiencyForLevel,
   liteDnDSuggestedMaxHp,
@@ -17,7 +18,7 @@ const CARD_CLASS = 'rounded-xl border border-slate-800 bg-[#0b0f18] p-3';
 const LABEL_CLASS = 'text-[11px] text-slate-400';
 
 export function LiteDnDSheetFields({ sheet, onChange, isNewCharacter = false }: LiteDnDSheetFieldsProps) {
-  const suggestedHp = liteDnDSuggestedMaxHp(sheet.level, sheet.attributes['CON'] ?? 10);
+  const suggestedHp = liteDnDSuggestedMaxHp(sheet.level, getLiteDnDConstitution(sheet.attributes));
   const weaponOptions: string[] = (LITE_DND_WEAPON_DICE as readonly string[]).includes(sheet.weaponDamage)
     ? [...LITE_DND_WEAPON_DICE]
     : [sheet.weaponDamage, ...LITE_DND_WEAPON_DICE];

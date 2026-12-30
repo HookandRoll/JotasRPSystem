@@ -58,6 +58,29 @@ export function formatDiceSpec({ count, sides, bonus }: DiceSpec): string {
   return `${count}d${sides}${suffix}`;
 }
 
+export type LiteDnDPhysicalAttribute = 'strength' | 'dexterity' | 'constitution';
+
+const PHYSICAL_ATTRIBUTE_PATTERNS: Record<LiteDnDPhysicalAttribute, RegExp> = {
+  strength: /^(for|str)$|^forca|^strength/,
+  dexterity: /^(des|dex|agi)$|^destreza|^dexterity|^agili|^reflex/,
+  constitution: /^(con|vig)$|^constitui|^constitution|^vigor|^resist|^vitali/,
+};
+
+export function findLiteDnDAttributeKey(
+  attributes: Record<string, number>,
+  attribute: LiteDnDPhysicalAttribute
+): string | undefined {
+  const pattern = PHYSICAL_ATTRIBUTE_PATTERNS[attribute];
+  return Object.keys(attributes).find((key) =>
+    pattern.test(key.normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase())
+  );
+}
+
+export function getLiteDnDConstitution(attributes: Record<string, number>): number {
+  const key = findLiteDnDAttributeKey(attributes, 'constitution');
+  return key === undefined ? 10 : attributes[key];
+}
+
 export function liteDnDProficiencyForLevel(level: number): number {
   return 2 + Math.floor((Math.max(1, level) - 1) / 4);
 }
