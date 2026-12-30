@@ -68,6 +68,8 @@ interface DraftCastMember {
   role: string;
   tier: CharacterTier;
   threatTier?: ThreatTier;
+  threatLevel?: number;
+  stats?: Record<string, number>;
   status?: CharacterStatus;
   subStatus?: CharacterSubStatus;
   subStatusNote?: string;
@@ -339,6 +341,8 @@ export function CampaignCreatorView({
       role: ch.role || 'Importado (Template)',
       tier: ch.tier || 'secondary',
       ...(ch.threatTier ? { threatTier: ch.threatTier } : {}),
+      ...(ch.threatLevel ? { threatLevel: ch.threatLevel } : {}),
+      ...(ch.stats ? { stats: ch.stats } : {}),
       ...(ch.status ? { status: ch.status } : {}),
       ...(ch.subStatus ? { subStatus: ch.subStatus } : {}),
       ...(ch.subStatusNote ? { subStatusNote: ch.subStatusNote } : {}),
@@ -2226,7 +2230,7 @@ export function CampaignCreatorView({
                                   setCast((prev) =>
                                     prev.map((c) =>
                                       c.localId === ch.localId
-                                        ? { ...c, threatTier: val || undefined }
+                                        ? { ...c, threatTier: val || undefined, threatLevel: undefined }
                                         : c
                                     )
                                   );
@@ -2241,6 +2245,11 @@ export function CampaignCreatorView({
                                   </option>
                                 ))}
                               </select>
+                              {ch.threatLevel && (
+                                <span className="rounded-full border border-amber-500/30 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
+                                  Nível {ch.threatLevel}/10
+                                </span>
+                              )}
                               {ch.origin === 'ai_original' && (
                                 <span className="rounded bg-violet-500/20 px-1.5 py-0.5 text-[9px] text-violet-300">
                                   IA Original

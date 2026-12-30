@@ -323,6 +323,8 @@ export const api = {
       role: string;
       tier: CharacterTier;
       threatTier?: ThreatTier;
+      threatLevel?: number;
+      stats?: Record<string, number>;
       status?: CharacterFile['status'];
       subStatus?: CharacterFile['subStatus'];
       subStatusNote?: string;
