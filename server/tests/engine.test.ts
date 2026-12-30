@@ -6,9 +6,11 @@ import {
   BESTIARY_JSON_TEMPLATE,
   CHARACTER_BATCH_JSON_TEMPLATE,
   CHARACTER_MARKDOWN_TEMPLATE,
+  clampAffinityByFear,
   computeRelationProfile,
   computeRelationTier,
   computeRequiredSuccesses,
+  getMaxAffinityForFear,
   getYzeAttributeUpgradeCost,
   getYzePowerUpgradeCost,
   getYzeSkillUpgradeCost,
@@ -1149,12 +1151,18 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
     const turn = await orchestrator.playNarratorTurn(snap.meta.id, showerMsg, () => {});
     expect(turn.entry.elapsedMinutes).toBe(9);
 
-    const trBefore = await store.getTranscript(snap.meta.id, plan.seasonId, plan.arcId, plan.episodeId);
+    const trBefore = (await store.getTranscript(snap.meta.id, plan.seasonId, plan.arcId, plan.episodeId)).map((e) =>
+      e.id === turn.entry.id ? { ...e, clockProvisional: true } : e
+    );
+    await store.replaceTranscript(snap.meta.id, plan.seasonId, plan.arcId, plan.episodeId, trBefore);
+    const tlBeforeReconcile = await store.getTimeline(snap.meta.id);
+    await store.saveTimeline(snap.meta.id, { ...tlBeforeReconcile, clockProvisional: true });
     const reconciled = await orchestrator.reconcileTurnClockWithKeeper({
       campaignId: snap.meta.id,
       seasonId: plan.seasonId,
       arcId: plan.arcId,
       episodeId: plan.episodeId,
+      expectedClockRevision: tlBeforeReconcile.clockRevision ?? 0,
       batchEntryIds: [turn.entry.id],
       batchEntries: trBefore.slice(-2),
       baseTimeline: beforeTurn,
@@ -1860,11 +1868,11 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
     expect(getYzeSkillUpgradeCost(3)).toBe(10);     // 3 -> 4
     expect(getYzeSkillUpgradeCost(4)).toBe(15);     // 4 -> 5
 
-    // 2. Threat Level 1-10 + Constitution required successes (Juggernaut vs Professor X vs Capanga)
-    expect(computeRequiredSuccesses(2, 2)).toBe(1);   // Capanga
-    expect(computeRequiredSuccesses(8, 2)).toBe(3);   // Professor X (high threat, low physical CON)
-    expect(computeRequiredSuccesses(8, 8)).toBe(12);  // Juggernaut (tank)
-    expect(computeRequiredSuccesses(10, 10)).toBe(20);// Cósmico
+    // 2. Threat Level 1-10 -> Required successes = Threat Level × 2
+    expect(computeRequiredSuccesses(2, 2)).toBe(4);   // Capanga T2 -> 4
+    expect(computeRequiredSuccesses(7, 7)).toBe(14);  // Vilão T7 -> 14
+    expect(computeRequiredSuccesses(8, 8)).toBe(16);  // Juggernaut T8 -> 16
+    expect(computeRequiredSuccesses(10, 10)).toBe(20);// Cósmico T10 -> 20
 
     // 3. Asymmetric NPC stats + live combat tracker appear in Narrator Context Pack
     const snap = await store.createCampaign({
@@ -1972,17 +1980,17 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       } as any,
     };
 
-    // Server MUST override LLM's guessed tier=4 with Juggernaut's real T8/CON8 (12 successes!) and Sentinela's real T5/CON6 (7 successes!)
+    // Server MUST override LLM's guessed tier=4 with Juggernaut's real T8 (16 successes!) and Sentinela's real T5 (10 successes!)
     const trackers1 = applyCombatUpdateToTrackers(mockSnap, [], parsed1.combatUpdate!);
     expect(trackers1).toHaveLength(2);
     expect(trackers1[0].name).toBe('Cain Marko (Juggernaut)');
     expect(trackers1[0].threatLevel).toBe(8);
     expect(trackers1[0].constitution).toBe(8);
-    expect(trackers1[0].requiredSuccesses).toBe(12);
+    expect(trackers1[0].requiredSuccesses).toBe(16);
     expect(trackers1[1].name).toContain('Sentinela Mark III');
     expect(trackers1[1].threatLevel).toBe(5);
     expect(trackers1[1].constitution).toBe(6);
-    expect(trackers1[1].requiredSuccesses).toBe(7);
+    expect(trackers1[1].requiredSuccesses).toBe(10);
 
     // 2. Malformed LLM syntax: missing closing tag, smart quotes, trailing comma, bare array, alias fields ("delta", "con")
     const sloppyReply = `Colossus acerta um gancho brutal no Fanático!\n<COMBAT_UPDATE>[{“name”:“Juggernaut”,“delta”:3,“notes”:“Recuou dois passos mas segue de pé”,},]`;
@@ -1992,7 +2000,7 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
 
     const trackers2 = applyCombatUpdateToTrackers(mockSnap, trackers1, parsed2.combatUpdate!);
     expect(trackers2[0].currentSuccesses).toBe(3);
-    expect(trackers2[0].requiredSuccesses).toBe(12);
+    expect(trackers2[0].requiredSuccesses).toBe(16);
     expect(trackers2[0].status).toBe('active'); // 3/12 still standing!
     expect(trackers2[0].notes).toContain('segue de pé');
 
@@ -2015,5 +2023,220 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
     const clearReply = `A simulação desliga.\n<COMBAT_UPDATE>{"clear":true}</COMBAT_UPDATE>`;
     const parsed4 = parseNarratorDirectives(clearReply, 'hero_world_yze');
     expect(applyCombatUpdateToTrackers(mockSnap, trackers2, parsed4.combatUpdate!)).toEqual([]);
+  });
+
+  it('persists 3rd-level emergencyNotes per episode, auto-clears on episode end, and elevates direct relation directives inside NPC cards', async () => {
+    // 1. High-affinity/respect/trust Aliado Leal (e.g., Emma Frost) gets explicit override directive
+    const emmaProfile = computeRelationProfile({
+      affinity: 10,
+      trust: 6,
+      tension: 4,
+      fear: 0,
+      respect: 10,
+      attachment: 6,
+      isRomantic: false,
+    });
+    expect(emmaProfile.archetype).toBe('Aliado Leal');
+    expect(emmaProfile.behavioralDirective).toContain('SOBRESCREVE frieza/hostilidade');
+
+    // 2. Episode emergencyNotes persist during episode and clear automatically when episode completes
+    const snap = await store.createCampaign({
+      name: 'Teste Emergência e Relações',
+      ruleSystemId: 'hero_world_yze',
+      universe: 'Marvel',
+      premise: 'Teste de 3º nível de memória e peso de relação direta.',
+      playerName: 'Juliano',
+    });
+    await orchestrator.planNewSeason(snap.meta.id, {
+      title: 'Season 1',
+      premise: 'Início na mansão.',
+      plotSeeds: [{ title: 'Treino matinal', priority: 'must_happen' }],
+      activate: true,
+    });
+    const activeMeta = await store.getCampaignMeta(snap.meta.id);
+    const ep1 = await store.getEpisode(
+      snap.meta.id,
+      activeMeta.activeSeasonId!,
+      activeMeta.activeArcId!,
+      activeMeta.activeEpisodeId!
+    );
+    expect(ep1.emergencyNotes).toBe('');
+
+    const savedEp1 = await store.saveEpisode(snap.meta.id, {
+      ...ep1,
+      emergencyNotes: 'Treinei de manhã e atingi 550BPM; só Bobby e Xavier sabem.',
+    });
+    expect(savedEp1.emergencyNotes).toContain('550BPM');
+
+    // Add an acidic NPC with high direct relation to player and verify Context Pack embeds the direct relation right inside the NPC card
+    const emma = await store.saveCharacter(snap.meta.id, {
+      id: 'emma_frost',
+      name: 'Emma Frost',
+      role: 'Telepata',
+      tier: 'ally',
+      origin: 'user',
+      sourceUrl: '',
+      portraitUrl: '',
+      personality: 'Ácida, sarcástica e orgulhosa.',
+      speechStyle: 'Fria e irônica.',
+      currentLocationId: ep1.featuredLocationId,
+      status: 'active',
+      subStatus: 'available',
+      subStatusNote: '',
+      appearance: '',
+      exampleDialogue: '',
+      powersOrTraits: 'Telepatia',
+      weaknesses: '',
+      backstory: '',
+      actingSubtext: '',
+      goals: [],
+      secrets: [],
+      memories: [],
+      tags: [],
+      updatedAt: new Date().toISOString(),
+    });
+    await store.saveEpisode(snap.meta.id, {
+      ...savedEp1,
+      featuredCharacterIds: [emma.id],
+    });
+    await store.saveRelations(snap.meta.id, {
+      relations: [
+        {
+          id: 'rel_emma_player',
+          fromId: emma.id,
+          toId: 'player',
+          label: 'Abertura cautelosa',
+          affinity: 10,
+          trust: 6,
+          tension: 4,
+          fear: 0,
+          respect: 10,
+          attachment: 6,
+          isRomantic: false,
+          summary: 'Emma respeita e confia em Juliano.',
+          history: [],
+          updatedAt: new Date().toISOString(),
+        },
+      ],
+      updatedAt: new Date().toISOString(),
+    });
+
+    const ctx = await orchestrator.getActiveContextPack(snap.meta.id);
+    expect(ctx.contextText).toContain('RELAÇÃO DIRETA ATUAL COM JULIANO');
+    expect(ctx.contextText).toContain('Aliado Leal');
+    expect(ctx.contextText).toContain('SOBRESCREVE frieza/hostilidade');
+
+    // Play a turn and close episode -> emergencyNotes MUST be wiped on completed ep_01 and empty on ep_02
+    await orchestrator.startEpisodeWithNarrator(snap.meta.id, {}, () => {});
+    await orchestrator.playNarratorTurn(snap.meta.id, 'Converso diretamente com Emma no corredor.', () => {});
+    const endRes = await orchestrator.endEpisodeAndRunPipeline(snap.meta.id, '');
+
+    const finishedEp1 = await store.getEpisode(
+      snap.meta.id,
+      activeMeta.activeSeasonId!,
+      activeMeta.activeArcId!,
+      'ep_01'
+    );
+    expect(finishedEp1.status).toBe('completed');
+    expect(finishedEp1.emergencyNotes).toBe('');
+
+    const nextEp = await store.getEpisode(
+      snap.meta.id,
+      activeMeta.activeSeasonId!,
+      endRes.nextArcId,
+      endRes.nextEpisodeId
+    );
+    expect(nextEp.emergencyNotes).toBe('');
+  });
+
+  it('caps maximum affinity based on fear level across shared helpers and relation persistence', async () => {
+    expect(getMaxAffinityForFear(0)).toBe(10);
+    expect(getMaxAffinityForFear(4)).toBe(10);
+    expect(getMaxAffinityForFear(5)).toBe(6);
+    expect(getMaxAffinityForFear(6)).toBe(5);
+    expect(getMaxAffinityForFear(7)).toBe(5);
+    expect(getMaxAffinityForFear(8)).toBe(4);
+    expect(getMaxAffinityForFear(9)).toBe(4);
+    expect(getMaxAffinityForFear(10)).toBe(3);
+
+    expect(clampAffinityByFear(10, 10)).toBe(3);
+    expect(clampAffinityByFear(10, 8)).toBe(4);
+    expect(clampAffinityByFear(10, 6)).toBe(5);
+    expect(clampAffinityByFear(10, 4)).toBe(10);
+    expect(clampAffinityByFear(-7, 10)).toBe(-7);
+
+    const profileHighFear = computeRelationProfile({
+      affinity: 10,
+      trust: 10,
+      tension: 7,
+      fear: 8,
+      respect: 10,
+      attachment: 2,
+    });
+    expect(profileHighFear.affinityCap).toBe(4);
+
+    const snap = await store.createCampaign({
+      name: 'Teste Medo Limita Afinidade',
+      ruleSystemId: 'hero_world_yze',
+      universe: 'Marvel',
+      playerName: 'Juliano',
+    });
+    await store.saveRelations(snap.meta.id, {
+      relations: [
+        {
+          id: 'rel_fear_cap',
+          fromId: 'npc_hank',
+          toId: 'player',
+          label: 'Cautela',
+          affinity: 10,
+          trust: 8,
+          tension: 6,
+          fear: 8,
+          respect: 9,
+          attachment: 2,
+          isRomantic: false,
+          summary: 'Teste',
+          history: [],
+          updatedAt: new Date().toISOString(),
+        },
+      ],
+      updatedAt: new Date().toISOString(),
+    });
+    const reloaded = await store.getRelations(snap.meta.id);
+    expect(reloaded.relations[0].affinity).toBe(4);
+  });
+
+  it('generates episode context.md (EpXContext) on closure and prefers it over summary.md in Narrator Context Pack', async () => {
+    const snap = await store.createCampaign({
+      name: 'Teste EpXContext',
+      ruleSystemId: 'hero_world_yze',
+      universe: 'Marvel',
+      playerName: 'Juliano',
+    });
+    const plan = await orchestrator.planNewSeason(snap.meta.id, {
+      title: 'Season 1',
+      premise: 'Teste de contexto cirúrgico por episódio.',
+      plotSeeds: [],
+      activate: true,
+    });
+    await orchestrator.startEpisodeWithNarrator(snap.meta.id, {}, () => {});
+    await orchestrator.playNarratorTurn(snap.meta.id, 'Investigo a sala e converso com a equipe.', () => {});
+    const closed = await orchestrator.endEpisodeAndRunPipeline(snap.meta.id, '');
+    expect(closed.nextEpisodeId).toBe('ep_02');
+
+    // Automatically generated context.md exists for ep_01
+    const autoCtx = await store.getEpisodeContext(snap.meta.id, plan.seasonId, plan.arcId, 'ep_01');
+    expect(autoCtx.length).toBeGreaterThan(10);
+
+    // Override context.md with a distinct marker and verify Narrator Context Pack reads context.md instead of summary.md
+    await store.saveEpisodeContext(
+      snap.meta.id,
+      plan.seasonId,
+      plan.arcId,
+      'ep_01',
+      '## Ep1Context Cirúrgico\nMARCADOR_EXCLUSIVO_EP1_CONTEXT para a LLM Narrator.'
+    );
+    const pack = await orchestrator.getActiveContextPack(snap.meta.id);
+    expect(pack.contextText).toContain('MARCADOR_EXCLUSIVO_EP1_CONTEXT');
   });
 });

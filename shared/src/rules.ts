@@ -211,6 +211,117 @@ export const YZE_STUNT_OPTIONS = [
   'Recuperar Fôlego (-1 Stress)',
 ] as const;
 
+export const CombatActionKindSchema = z.enum(['none', 'attack', 'heal', 'defend']);
+export type CombatActionKind = z.infer<typeof CombatActionKindSchema>;
+
+export const EnemyCounterRollSchema = z.object({
+  targetId: z.string(),
+  targetName: z.string(),
+  threatLevel: z.number().int().min(1).max(10),
+  baseDice: z.number().int().min(0).max(20),
+  penaltyDice: z.number().int().min(0).default(0),
+  dice: z.array(z.number().int().min(1).max(6)),
+  hits: z.number().int().min(0),
+  skippedReason: z.string().optional(),
+});
+export type EnemyCounterRoll = z.infer<typeof EnemyCounterRollSchema>;
+
+export const CombatTargetHitSummarySchema = z.object({
+  targetId: z.string(),
+  targetName: z.string(),
+  successesApplied: z.number().int().min(0),
+  previousSuccesses: z.number().int().min(0),
+  newSuccesses: z.number().int().min(0),
+  requiredSuccesses: z.number().int().min(1),
+  newStatus: z.enum(['active', 'staggered', 'defeated', 'retreated']),
+  defeatedNow: z.boolean().default(false),
+  appliedConditions: z.array(z.string()).default([]),
+});
+export type CombatTargetHitSummary = z.infer<typeof CombatTargetHitSummarySchema>;
+
+export const CombatTurnResolutionSchema = z.object({
+  action: CombatActionKindSchema,
+  areaAttack: z.boolean().default(false),
+  targetHits: z.array(CombatTargetHitSummarySchema).default([]),
+  healedHp: z.number().int().min(0).default(0),
+  defenseBlockedHits: z.number().int().min(0).default(0),
+  coverBlockedHits: z.number().int().min(0).default(0),
+  advantageGrantedDice: z.number().int().min(0).default(0),
+  advantageConsumedDice: z.number().int().min(0).default(0),
+  infoStuntCount: z.number().int().min(0).default(0),
+  enemyRolls: z.array(EnemyCounterRollSchema).default([]),
+  totalEnemyHitsRaw: z.number().int().min(0).default(0),
+  netEnemyHitsTaken: z.number().int().min(0).default(0),
+  playerHpBefore: z.number().int().min(0),
+  playerHpAfter: z.number().int().min(0),
+  playerMaxHp: z.number().int().min(1),
+  heavyBlowTriggered: z.boolean().default(false),
+  constitutionKey: z.string().optional(),
+  constitutionBefore: z.number().int().min(0).optional(),
+  constitutionAfter: z.number().int().min(0).optional(),
+  stressAdded: z.number().int().min(0).default(0),
+  playerBroken: z.boolean().default(false),
+});
+export type CombatTurnResolution = z.infer<typeof CombatTurnResolutionSchema>;
+
+export interface YzeCombatHpSpec {
+  maxHp: number;
+  constitutionKey: string;
+  constitutionMax: number;
+  secondAttrKey: string;
+  secondAttrMax: number;
+  vigorSkill: number;
+}
+
+export function computeYzeCombatMaxHp(player: Pick<YzePlayerSheet, 'attributes' | 'skills'>): YzeCombatHpSpec {
+  const norm = (s: string) =>
+    s
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .trim();
+
+  const entries = Object.entries(player.attributes);
+  if (entries.length === 0) {
+    return {
+      maxHp: 6,
+      constitutionKey: 'Constituição',
+      constitutionMax: 3,
+      secondAttrKey: 'Força',
+      secondAttrMax: 3,
+      vigorSkill: 0,
+    };
+  }
+
+  const conEntry =
+    entries.find(([k]) => /constitui|resist|vigor/.test(norm(k))) ??
+    entries.find(([k]) => /forca|corpo/.test(norm(k))) ??
+    entries[0];
+
+  const remaining = entries.filter(([k]) => k !== conEntry[0]);
+  const physicalRemaining = remaining.filter(([k]) => /forca|agilidade|destreza|corpo/.test(norm(k)));
+  const candidates = physicalRemaining.length > 0 ? physicalRemaining : remaining;
+  const secondEntry =
+    candidates.length > 0
+      ? candidates.reduce((best, cur) => (cur[1].max > best[1].max ? cur : best), candidates[0])
+      : conEntry;
+
+  const vigorEntry = Object.entries(player.skills ?? {}).find(([k]) => /^(vigor|resistencia)$/.test(norm(k)));
+  const vigorSkill = Math.max(0, vigorEntry?.[1] ?? 0);
+  const constitutionMax = Math.max(1, conEntry[1].max);
+  const secondAttrMax = Math.max(0, secondEntry === conEntry ? 0 : secondEntry[1].max);
+  const maxHp = Math.max(6, 2 * constitutionMax + secondAttrMax + 2 * vigorSkill);
+
+  return {
+    maxHp,
+    constitutionKey: conEntry[0],
+    constitutionMax,
+    secondAttrKey: secondEntry[0],
+    secondAttrMax,
+    vigorSkill,
+  };
+}
+
 export const YzeDieSchema = z.object({
   id: z.string(),
   kind: z.enum(['base', 'skill', 'power', 'stress']),
@@ -233,6 +344,12 @@ export const YzeRollInputSchema = z.object({
   modifier: z.number().int().min(-10).max(10).default(0),
   heroPointsSpent: z.number().int().min(0).max(5).optional(),
   requestId: z.string().optional(),
+  combatAction: CombatActionKindSchema.optional(),
+  targetId: z.string().min(1).optional(),
+  targetName: z.string().max(120).optional(),
+  areaAttack: z.boolean().optional(),
+  triggerEnemyCounterAttack: z.boolean().optional(),
+  advantageDiceUsed: z.number().int().min(0).max(6).optional(),
 });
 export type YzeRollInput = z.infer<typeof YzeRollInputSchema>;
 
@@ -254,6 +371,13 @@ export const YzeRollResultSchema = z.object({
   pushed: z.boolean(),
   canPush: z.boolean(),
   requestId: z.string().optional(),
+  combatAction: CombatActionKindSchema.optional(),
+  targetId: z.string().min(1).optional(),
+  targetName: z.string().max(120).optional(),
+  areaAttack: z.boolean().optional(),
+  triggerEnemyCounterAttack: z.boolean().optional(),
+  advantageDiceUsed: z.number().int().min(0).max(6).optional(),
+  combatResolution: CombatTurnResolutionSchema.optional(),
   timestamp: z.string(),
 });
 export type YzeRollResult = z.infer<typeof YzeRollResultSchema>;

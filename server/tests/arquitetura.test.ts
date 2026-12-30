@@ -249,6 +249,22 @@ async function narratorBody() {
 }
 
 describe('Contexto entregue ao narrador', () => {
+  it('injeta a variação só no INTERNAL_STATE e não a grava no histórico', async () => {
+    const marker = 'Variação narrativa só neste turno';
+    expect(await narratorBody()).not.toContain(marker);
+    expect(await narratorBody()).not.toContain(marker);
+    const { messages } = JSON.parse(await narratorBody()) as { messages: Array<{ role: string; content: string }> };
+    const guidance = messages.filter(m => m.content.includes(marker));
+    expect(guidance).toHaveLength(1);
+    expect(guidance[0]).toBe(messages.at(-2));
+    expect(guidance[0].role).toBe('system');
+    expect(guidance[0].content).toMatch(/<INTERNAL_STATE>[\s\S]*“o trem passou”[\s\S]*<\/INTERNAL_STATE>/);
+    expect(JSON.stringify(await store.getTranscript(...first))).not.toContain(marker);
+    await agents.undoLastTurn(id);
+    await agents.undoLastTurn(id);
+    expect(await narratorBody()).not.toContain(marker);
+  });
+
   it('C1 · controle positivo do filtro direto de notas privadas', async () => {
     const ep = await store.getEpisode(...first);
     await store.saveEpisode(id, { ...ep, directorSecretNotes: 'NOTA_EXCLUSIVA_9214' });

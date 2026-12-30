@@ -1,8 +1,6 @@
 import type { CampaignSnapshot, FileMemoryStore } from './fileStore.js';
-import {
-  findMentionedOffScreenCharacters,
-  findMentionedOffScreenLocations,
-} from '../agents/contextBuilder.js';
+import { findMentionedOffScreenLocations } from '../agents/contextBuilder.js';
+import { resolveScenePresence } from '../agents/scenePresence.js';
 
 export async function sceneSnapshot(store: FileMemoryStore, id: string, input = ''): Promise<CampaignSnapshot> {
   const meta = await store.getCampaignMeta(id);
@@ -12,10 +10,10 @@ export async function sceneSnapshot(store: FileMemoryStore, id: string, input = 
     store.getSeason(id, s), store.getArc(id, s, a), store.getEpisode(id, s, a, e),
     store.getPlayer(id), store.getRuleSystem(meta.ruleSystemId || meta.system),
     store.getWorldState(id), store.getTimeline(id), store.listLoreDocuments(id),
-    store.roster(id), store.locationRoster(id), store.getTranscript(id, s, a, e, 4),
+    store.roster(id), store.locationRoster(id), store.getTranscript(id, s, a, e, 8),
   ]);
   const loc = episode.featuredLocationId || worldState.activeLocationId;
-  const mentions = recent.map(t => t.content);
+  const mentions = recent.slice(-4).map(t => t.content);
   if (input) mentions.push(input);
   const recentMentions = mentions.slice(-4);
   const mentionedLocStubs = findMentionedOffScreenLocations(locRoster, loc, recentMentions);
@@ -23,15 +21,30 @@ export async function sceneSnapshot(store: FileMemoryStore, id: string, input = 
     loc ? store.getLocation(id, loc) : Promise.resolve(null),
     Promise.all(mentionedLocStubs.map(l => store.getLocation(id, l.id))),
   ]);
-  const present = roster.filter(c => episode.featuredCharacterIds.includes(c.id) ||
-    (location && c.currentLocationId === location.id && c.status !== 'dead'));
-  const included = present.length ? present : roster.filter(c => c.status !== 'dead').slice(0, 6);
-  const ids = new Set(['player', ...included.map(c => c.id)]);
-  const offscreen = findMentionedOffScreenCharacters(roster.filter(c => c.status !== 'dead'), ids, recentMentions, included);
-  const selected = [...included, ...offscreen];
+  const presence = resolveScenePresence({
+    allCharacters: roster,
+    episode,
+    activeLocation: location,
+    activeSubLocationId: worldState.activeSubLocationId,
+    recentTranscript: recent,
+    extraMentionText: input,
+  });
+  // Load full character sheets only for physically present, featured-elsewhere, mentioned, and a bounded set
+  // of same-building other-room residents (so contextBuilder can list them as "in other rooms" with subStatus,
+  // while keeping O(k) disk reads!). Relation shards are loaded only for present/featured/mentioned actors.
+  const relationTargets = [
+    ...presence.presentCharacters,
+    ...presence.featuredElsewhereCharacters,
+    ...presence.mentionedOffScreenCharacters,
+  ];
+  const selected = [
+    ...relationTargets,
+    ...presence.mentionedDeceasedCharacters,
+    ...presence.sameBuildingOtherRoomCharacters.slice(0, 16),
+  ];
   const [cards, edges] = await Promise.all([
     Promise.all(selected.map(c => store.getCharacter(id, c.id))),
-    store.getRelationsForEntities(id, ['player', ...selected.map(c => c.id)]),
+    store.getRelationsForEntities(id, ['player', ...relationTargets.map(c => c.id)]),
   ]);
   const loadedLocations = [
     ...(location ? [location] : []),
@@ -153,7 +166,8 @@ export async function loadNarrativeChronicle(
   for (let j = limit - 1; j >= 0 && chronicle.recentEpisodesInArc.length < 3; j--) {
     const ep = await store.getEpisode(id, activeSeason.id, activeArc.id, activeArc.episodeOrder[j]);
     if (ep.status !== 'completed') continue;
-    const summary = (await store.getEpisodeSummary(id, activeSeason.id, activeArc.id, ep.id)).trim();
+    const epContext = (await store.getEpisodeContext(id, activeSeason.id, activeArc.id, ep.id)).trim();
+    const summary = epContext || (await store.getEpisodeSummary(id, activeSeason.id, activeArc.id, ep.id)).trim();
     if (summary) {
       chronicle.recentEpisodesInArc.unshift({
         title: `S${activeSeason.number} A${activeArc.number} Ep${ep.number}`,
@@ -191,8 +205,9 @@ export async function recentSummaries(store: FileMemoryStore, id: string, snapsh
       for (let j = limit - 1; j >= 0 && result.length < 3; j--) {
         const ep = await store.getEpisode(id, season.id, arc.id, order[j]);
         if (ep.status !== 'completed') continue;
-        const summary = await store.getEpisodeSummary(id, season.id, arc.id, ep.id);
-        if (summary.trim()) result.unshift({ title: `S${season.number} A${arc.number} Ep${ep.number}`, summary });
+        const epContext = (await store.getEpisodeContext(id, season.id, arc.id, ep.id)).trim();
+        const summary = epContext || (await store.getEpisodeSummary(id, season.id, arc.id, ep.id)).trim();
+        if (summary) result.unshift({ title: `S${season.number} A${arc.number} Ep${ep.number}`, summary });
       }
     }
   }

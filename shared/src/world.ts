@@ -181,19 +181,9 @@ export function resolveThreatLevel(subject: { threatLevel?: number; threatTier?:
  * based on Threat Level (1..10) and Constitution (1..10, weighted 70% for physical durability).
  * Example: Capanga (T2, CON 2) = 1 | Professor X (T8, CON 2) = 3 | Juggernaut (T8, CON 8) = 12.
  */
-export function computeRequiredSuccesses(threatLevel: number, constitution?: number): number {
+export function computeRequiredSuccesses(threatLevel: number, _constitution?: number): number {
   const t = Math.max(1, Math.min(10, Math.round(threatLevel)));
-  const c = constitution !== undefined ? Math.max(1, Math.min(10, Math.round(constitution))) : t;
-  const weighted = c * 0.7 + t * 0.3;
-  if (weighted <= 2.5) return 1;
-  if (weighted <= 3.5) return 2;
-  if (weighted <= 4.5) return 3;
-  if (weighted <= 5.5) return 5;
-  if (weighted <= 6.5) return 7;
-  if (weighted <= 7.5) return 9;
-  if (weighted <= 8.5) return 12;
-  if (weighted <= 9.5) return 15;
-  return 20;
+  return t * 2;
 }
 
 export const BestiaryEntrySchema = z.object({
@@ -367,7 +357,8 @@ export const RelationEntrySchema = z.object({
   fromId: z.string().min(1), // "player" or character id
   toId: z.string().min(1),
   label: z.string().default('Conhecido'),
-  affinity: z.number().int().min(-10).max(10).default(0), // -10 (Ódio) .. +10 (Afeto)
+  affinity: z.number().int().min(-10).max(10).default(0), // Expressed affinity (-10..+10), capped temporarily by fear
+  baseAffinity: z.number().int().min(-10).max(10).optional(), // True underlying base affinity (preserved when fear spikes so recovery is reversible!)
   trust: z.number().int().min(-10).max(10).default(0), // -10 (Traição) .. +10 (Lealdade)
   tension: z.number().int().min(0).max(10).default(0), // 0 (Calmo) .. 10 (Atrito/Conflito)
   fear: z.number().int().min(0).max(10).default(0), // 0 (Sem Medo) .. 10 (Terror/Ameaça)
@@ -385,6 +376,11 @@ export interface RelationProfile {
   tone: 'emerald' | 'cyan' | 'slate' | 'amber' | 'orange' | 'rose' | 'pink';
   uniqueTags: string[];
   attachmentCap: number;
+  affinityCap: number;
+  baseAffinity: number;
+  expressedAffinity: number;
+  affinityCappedByFear: boolean;
+  behavioralDirective: string;
 }
 
 export function clampAttachment(value: number, isRomantic: boolean): number {
@@ -392,8 +388,32 @@ export function clampAttachment(value: number, isRomantic: boolean): number {
   return Math.max(0, Math.min(max, Math.round(value)));
 }
 
+/**
+ * Fear restricts how warm/affectionate a character can express toward another
+ * without destroying their stored baseAffinity:
+ * - Fear 0..4: no cap (affinity up to +10)
+ * - Fear 5: affinity capped at +6
+ * - Fear 6..7: affinity capped at +5
+ * - Fear 8..9: affinity capped at +4
+ * - Fear 10: affinity capped at +3
+ */
+export function getMaxAffinityForFear(fear: number): number {
+  const f = Math.max(0, Math.min(10, Math.round(fear ?? 0)));
+  if (f >= 10) return 3;
+  if (f >= 8) return 4;
+  if (f >= 6) return 5;
+  if (f >= 5) return 6;
+  return 10;
+}
+
+export function clampAffinityByFear(affinity: number, fear: number): number {
+  const maxAff = getMaxAffinityForFear(fear);
+  return Math.max(-10, Math.min(maxAff, Math.round(affinity ?? 0)));
+}
+
 export function computeRelationProfile(rel: {
   affinity?: number;
+  baseAffinity?: number;
   trust: number;
   tension: number;
   fear?: number;
@@ -401,19 +421,27 @@ export function computeRelationProfile(rel: {
   attachment?: number;
   isRomantic?: boolean;
 }): RelationProfile {
-  const affinity = rel.affinity ?? 0;
+  const fear = rel.fear ?? 0;
+  const affinityCap = getMaxAffinityForFear(fear);
+  const baseAffinity = Math.max(-10, Math.min(10, Math.round(rel.baseAffinity ?? rel.affinity ?? 0)));
+  const expressedAffinity = Math.min(baseAffinity, affinityCap);
+  const affinity = expressedAffinity;
+  const affinityCappedByFear = expressedAffinity < baseAffinity;
   const trust = rel.trust ?? 0;
   const tension = rel.tension ?? 0;
-  const fear = rel.fear ?? 0;
   const respect = rel.respect ?? 0;
   const attachment = rel.attachment ?? 0;
   const isRomantic = Boolean(rel.isRomantic) || attachment > 10;
   const attachmentCap = isRomantic ? 20 : 10;
 
+  const isStrongLoyalBond = trust >= 6 && respect >= 4 && (expressedAffinity >= 3 || baseAffinity >= 4);
   const uniqueTags: string[] = [];
 
-  // Emergent unique status combinations
-  if (respect >= 5 && tension >= 5 && affinity >= 0) {
+  // Emergent unique status combinations (keep loyal bonds distinct from competitive rivalry!)
+  if (isStrongLoyalBond && fear >= 6) {
+    uniqueTags.push('Teme seu Poder');
+    if (tension >= 6) uniqueTags.push('Cautela sob Tensão');
+  } else if (respect >= 5 && tension >= 5 && affinity >= 0 && fear < 6 && trust < 6) {
     uniqueTags.push('Rivalidade Amigável');
   } else if (respect >= 5 && tension >= 6 && affinity < 0) {
     uniqueTags.push('Rivalidade Respeitosa');
@@ -421,21 +449,25 @@ export function computeRelationProfile(rel: {
     uniqueTags.push('Rivalidade Hostil');
   }
 
+  if (affinityCappedByFear) {
+    uniqueTags.push('Afeto Contido pelo Temor');
+  }
+
   if (isRomantic && attachment >= 15) {
     uniqueTags.push('Romance Profundo');
   } else if (isRomantic && attachment >= 11) {
     uniqueTags.push('Vínculo Romântico');
-  } else if (attachment >= 9 && affinity >= 5) {
+  } else if (attachment >= 9 && baseAffinity >= 5) {
     uniqueTags.push('Inseparáveis');
   }
 
   if (fear >= 6 && (affinity <= -3 || trust <= -3)) {
     uniqueTags.push('Teme Confronto Direto');
-  } else if (respect >= 6 && fear >= 5) {
+  } else if (respect >= 6 && fear >= 5 && !isStrongLoyalBond) {
     uniqueTags.push('Admiração Intimidada');
   }
 
-  if (affinity >= 4 && trust <= -3) {
+  if (baseAffinity >= 4 && trust <= -3) {
     uniqueTags.push('Afeto sem Confiança');
   }
   if (respect <= -5 && affinity <= -2) {
@@ -445,20 +477,29 @@ export function computeRelationProfile(rel: {
     uniqueTags.push('Laço em Crise');
   }
 
-  // Primary computed archetype
+  // Primary computed archetype (separates stable loyal bond from situational fear/tension)
   let archetype = 'Conhecido Neutro';
   let tone: RelationProfile['tone'] = 'slate';
 
   if (isRomantic && attachment >= 14 && tension >= 6) {
     archetype = 'Romance em Crise';
     tone = 'pink';
-  } else if (isRomantic && attachment >= 14 && affinity >= 5) {
+  } else if (isRomantic && attachment >= 14 && (affinity >= 5 || baseAffinity >= 6)) {
     archetype = 'Romance Profundo';
     tone = 'pink';
   } else if (isRomantic && attachment >= 11) {
     archetype = 'Romance';
     tone = 'pink';
-  } else if (respect >= 5 && tension >= 5 && affinity >= 0) {
+  } else if (isStrongLoyalBond && fear >= 6) {
+    archetype = 'Aliado Leal (Amedrontado)';
+    tone = 'amber';
+  } else if (attachment >= 8 && affinity >= 6 && trust >= 6 && tension <= 3) {
+    archetype = 'Irmandade / Melhores Amigos';
+    tone = 'emerald';
+  } else if (isStrongLoyalBond && tension >= 6) {
+    archetype = 'Aliado Leal em Tensão';
+    tone = 'amber';
+  } else if (respect >= 5 && tension >= 5 && affinity >= 0 && fear < 6 && trust < 6) {
     archetype = 'Rivalidade Amigável';
     tone = 'cyan';
   } else if (respect <= -2 && tension >= 6) {
@@ -470,16 +511,13 @@ export function computeRelationProfile(rel: {
   } else if (affinity <= -6 || (trust <= -6 && respect <= -3)) {
     archetype = 'Inimigo Mortal';
     tone = 'rose';
-  } else if (attachment >= 8 && affinity >= 6 && trust >= 6 && tension <= 3) {
-    archetype = 'Irmandade / Melhores Amigos';
-    tone = 'emerald';
   } else if (attachment >= 7 && tension >= 6) {
     archetype = 'Laço Profundo em Crise';
     tone = 'amber';
   } else if (respect >= 5 && tension >= 6) {
     archetype = 'Rivalidade Respeitosa';
     tone = 'amber';
-  } else if (trust >= 6 && respect >= 4 && affinity >= 3) {
+  } else if (isStrongLoyalBond) {
     archetype = 'Aliado Leal';
     tone = 'emerald';
   } else if (fear >= 7 && respect <= 0) {
@@ -499,11 +537,104 @@ export function computeRelationProfile(rel: {
     tone = 'amber';
   }
 
+  let behavioralDirective =
+    'Postura cotidiana e neutra: converse de forma direta e natural, sem hostilidade gratuita nem intimidade forçada.';
+
+  switch (archetype) {
+    case 'Romance Profundo':
+      behavioralDirective =
+        'Intimidade, afeto e proteção evidentes; mesmo NPCs ácidos, orgulhosos ou reservados baixam a guarda, falam com franqueza e calor real (provocações são carinhosas, NUNCA frias ou cruéis).';
+      break;
+    case 'Romance':
+      behavioralDirective =
+        'Interesse romântico e carinho claros; mesmo personalidades sarcásticas ou duras suavizam o tom, demonstram cuidado e cumplicidade visíveis e evitam tratar o alvo com frieza de estranho.';
+      break;
+    case 'Romance em Crise':
+      behavioralDirective =
+        'Atrito real misturado com apego forte — pode discutir de forma direta e dolorosa, mas deixa claro que se importa profundamente e não trata o outro com indiferença.';
+      break;
+    case 'Irmandade / Melhores Amigos':
+      behavioralDirective =
+        'Parceria profunda, lealdade total e leveza; mesmo personalidades secas ou ácidas tratam o alvo como alguém muito próximo, com humor cúmplice, apoio direto e zero barreira fria.';
+      break;
+    case 'Aliado Leal (Amedrontado)':
+      behavioralDirective =
+        'Aliado leal e confiável, mas genuinamente assustado com o poder ou as ações recentes do protagonista — pede cautela, mantém guarda/distância física por segurança e contém demonstrações calorosas, porém CONTINUA ajudando e protegendo (NUNCA trate como rival ou inimigo).';
+      break;
+    case 'Aliado Leal em Tensão':
+      behavioralDirective =
+        'Aliado leal passando por atrito situacional sério — confronta a divergência com franqueza direta sem quebrar a confiança construída nem tratar o protagonista como rival hostil.';
+      break;
+    case 'Aliado Leal':
+      behavioralDirective =
+        baseAffinity >= 7 || attachment >= 5 || respect >= 8
+          ? 'Vínculo muito forte de lealdade, apreço e respeito real — SOBRESCREVE frieza/hostilidade padrão da ficha! Mesmo NPCs ácidos, elitistas ou sarcásticos baixam a guarda, apoiam, protegem e falam com cumplicidade e franqueza (acidez vira provocação leve/afetiva, NUNCA desprezo ou crueldade).'
+          : 'Parceiro confiável e respeitado — age com lealdade prática, apoio direto e menos barreiras defensivas, mesmo mantendo sua voz própria.';
+      break;
+    case 'Amigo / Aliado':
+      behavioralDirective =
+        'Simpatia e abertura genuínas — trata o alvo com boa vontade, parceria e tom mais caloroso/direto, suavizando acidez ou desconfiança padrão da ficha.';
+      break;
+    case 'Rivalidade Amigável':
+      behavioralDirective =
+        'Provocação afiada e competitividade direta, mas apoiadas em respeito sólido e boa-fé — reconhece méritos na cara e não age com ódio ou desprezo.';
+      break;
+    case 'Rivalidade Respeitosa':
+      behavioralDirective =
+        'Discorda de forma firme e direta, sem rodeios, mas respeita a competência do alvo e trata a divergência como igual para igual.';
+      break;
+    case 'Laço Profundo em Crise':
+      behavioralDirective =
+        'Conflito aberto que dói justamente porque existe vínculo real — confronta de forma direta sem fingir indiferença.';
+      break;
+    case 'Rivalidade Hostil':
+      behavioralDirective =
+        'Atrito duro e confrontativo — aqui o lado ácido, seco ou impaciente aparece sem filtro, mas ainda falando de forma direta sobre o problema.';
+      break;
+    case 'Inimigo Mortal':
+      behavioralDirective =
+        'Hostilidade aberta e sem concessões; zero cordialidade gratuita.';
+      break;
+    case 'Inimigo Amedrontado':
+      behavioralDirective =
+        'Hostilidade contida por medo real; evita confronto frontal imprudente e calcula recuos.';
+      break;
+    case 'Hostil / Desconfiado':
+      behavioralDirective =
+        'Guarda alta, pouca paciência e ceticismo direto — exige fatos concretos antes de ceder espaço.';
+      break;
+    case 'Admiração Intimidada':
+      behavioralDirective =
+        'Reconhece o peso/poder do alvo com cautela visível e respeito tenso.';
+      break;
+    case 'Submissão por Medo':
+      behavioralDirective =
+        'Evita contrariar diretamente por temor das consequências.';
+      break;
+    case 'Tensão Alta':
+      behavioralDirective =
+        affinity >= 4 || respect >= 5
+          ? 'Momento tenso e direto, mas preservando o respeito/apreço já construído — discute o problema de frente sem apagar o vínculo.'
+          : 'Clima carregado e direto ao ponto — expõe o incômodo sem rodeios nem enigmas.';
+      break;
+    default:
+      if (affinity >= 5 || respect >= 6) {
+        behavioralDirective =
+          'Apreço e respeito já evidentes — postura claramente mais aberta, receptiva e cooperativa do que com um estranho.';
+      }
+      break;
+  }
+
   return {
     archetype,
     tone,
     uniqueTags: uniqueTags.filter((t) => t !== archetype),
     attachmentCap,
+    affinityCap,
+    baseAffinity,
+    expressedAffinity,
+    affinityCappedByFear,
+    behavioralDirective,
   };
 }
 
@@ -669,6 +800,7 @@ export const TimelineSchema = z.object({
   lastTimeDeltaMinutes: z.number().int().min(0).default(0),
   lastTimeReason: z.string().default(''),
   clockProvisional: z.boolean().default(false),
+  clockRevision: z.number().int().min(0).default(0),
   events: z.array(TimelineEventSchema).default([]),
   scheduledEvents: z.array(ScheduledEventSchema).default([]),
   updatedAt: z.string(),

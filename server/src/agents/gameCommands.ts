@@ -5,14 +5,15 @@ import type { FileMemoryStore } from '../storage/fileStore.js';
 import { CampaignBusy } from '../storage/campaignTransaction.js';
 import type { AgentOrchestrator } from './orchestrator.js';
 
-const version = z.object({
+export const EpisodeVersionSchema = z.object({
   seasonId: z.string().min(1), arcId: z.string().min(1), episodeId: z.string().min(1), lastEntryId: z.string(),
 });
+const version = EpisodeVersionSchema;
 function key(kind: string, expected: EpisodeVersion, payload: unknown) {
   return createHash('sha256').update(JSON.stringify([kind, expected, payload])).digest('hex');
 }
 
-async function check(store: FileMemoryStore, id: string, expected: EpisodeVersion) {
+export async function assertEpisodeVersion(store: FileMemoryStore, id: string, expected: EpisodeVersion) {
   const meta = await store.getCampaignMeta(id);
   const { seasonId: s, arcId: a, episodeId: e } = expected;
   if (meta.activeSeasonId !== s || meta.activeArcId !== a || meta.activeEpisodeId !== e) {
@@ -24,6 +25,7 @@ async function check(store: FileMemoryStore, id: string, expected: EpisodeVersio
     throw new CampaignBusy('Há um turno mais recente. Recarregue a mesa.');
   }
 }
+const check = assertEpisodeVersion;
 
 export async function playCommand<T extends object>(store: FileMemoryStore, id: string, kind: string,
   body: unknown, fn: () => Promise<T>) {

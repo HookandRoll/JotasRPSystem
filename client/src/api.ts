@@ -492,11 +492,21 @@ export const api = {
   addPlotSeed: (
     id: string,
     seasonId: string,
-    seed: { title: string; description: string; priority: 'must_happen' | 'may_happen' }
+    seed: { title: string; description: string; priority: 'must_happen' | 'may_happen'; arcId?: string }
   ) =>
     jsonReq<Season>(`/api/campaigns/${id}/seasons/${seasonId}/seeds`, {
       method: 'POST',
       body: JSON.stringify(seed),
+    }),
+  updatePlotSeed: (
+    id: string,
+    seasonId: string,
+    seedId: string,
+    patch: { status?: 'pending' | 'in_progress' | 'resolved' | 'discarded'; priority?: 'must_happen' | 'may_happen' }
+  ) =>
+    jsonReq<Season>(`/api/campaigns/${id}/seasons/${seasonId}/seeds/${seedId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
     }),
   getTranscript: (id: string, seasonId: string, arcId: string, episodeId: string) =>
     jsonReq<TranscriptEntry[]>(
@@ -505,6 +515,20 @@ export const api = {
   getEpisodeSummary: (id: string, seasonId: string, arcId: string, episodeId: string) =>
     jsonReq<{ summary: string }>(
       `/api/campaigns/${id}/seasons/${seasonId}/arcs/${arcId}/episodes/${episodeId}/summary`
+    ),
+  getEpisodeContext: (id: string, seasonId: string, arcId: string, episodeId: string) =>
+    jsonReq<{ context: string }>(
+      `/api/campaigns/${id}/seasons/${seasonId}/arcs/${arcId}/episodes/${episodeId}/context`
+    ),
+  generateEpisodeContext: (id: string, seasonId: string, arcId: string, episodeId: string) =>
+    jsonReq<{ context: string }>(
+      `/api/campaigns/${id}/seasons/${seasonId}/arcs/${arcId}/episodes/${episodeId}/context/generate`,
+      { method: 'POST' }
+    ),
+  saveEpisodeContext: (id: string, seasonId: string, arcId: string, episodeId: string, context: string) =>
+    jsonReq<{ context: string }>(
+      `/api/campaigns/${id}/seasons/${seasonId}/arcs/${arcId}/episodes/${episodeId}/context`,
+      { method: 'PUT', body: JSON.stringify({ context }) }
     ),
   getContextPack: (id: string) => jsonReq<ContextPackResponse>(`/api/campaigns/${id}/context-pack`),
 
@@ -525,7 +549,7 @@ export const api = {
       { message, expected },
       onToken
     ),
-  undoLastTurn: (id: string, mode: 'turn' | 'narrator_only' = 'turn') =>
+  undoLastTurn: (id: string, expected: EpisodeVersion, mode: 'turn' | 'narrator_only' = 'turn') =>
     jsonReq<{
       transcript: TranscriptEntry[];
       episode: Episode;
@@ -533,9 +557,14 @@ export const api = {
       removedPlayerMessage: string;
     }>(`/api/campaigns/${id}/play/undo`, {
       method: 'POST',
-      body: JSON.stringify({ mode }),
+      body: JSON.stringify({ mode, expected }),
     }),
-  regenerateLastReplyStream: (id: string, onToken: (tok: string) => void, instruction?: string) =>
+  regenerateLastReplyStream: (
+    id: string,
+    expected: EpisodeVersion,
+    onToken: (tok: string) => void,
+    instruction?: string
+  ) =>
     readSseStream<{
       entry: TranscriptEntry;
       rollRequest: RollRequest | null;
@@ -544,7 +573,7 @@ export const api = {
       timeline: TurnUpdate['timeline'];
     }>(
       `/api/campaigns/${id}/play/regenerate/stream`,
-      instruction?.trim() ? { instruction: instruction.trim() } : {},
+      { expected, ...(instruction?.trim() ? { instruction: instruction.trim() } : {}) },
       onToken
     ),
   rollDice: (id: string, input: LiteDnDRollInput | YzeRollInput) =>
@@ -568,7 +597,12 @@ export const api = {
       body: JSON.stringify({ rollId }),
     }),
   discardRoll: (id: string, rollId: string) =>
-    jsonReq<{ ok: boolean }>(`/api/campaigns/${id}/dice/discard`, { method: 'POST', body: JSON.stringify({ rollId }) }),
+    jsonReq<{
+      ok: boolean;
+      discardedRollId?: string;
+      wasOrphaned?: boolean;
+      retainedCosts?: { attributeDamage: number; stressGain: number; heroPointsSpent: number };
+    }>(`/api/campaigns/${id}/dice/discard`, { method: 'POST', body: JSON.stringify({ rollId }) }),
   commitRollStream: (
     id: string,
     rollResult: RollResult,
@@ -594,11 +628,26 @@ export const api = {
       onToken
     ),
 
-  // Combat Target Success Trackers
+  // Combat Target Success Trackers & Combat Vitality State
   saveCombatTrackers: (id: string, trackers: CombatTargetTracker[]) =>
     jsonReq<Episode>(`/api/campaigns/${id}/episode/combat-trackers`, {
       method: 'PUT',
       body: JSON.stringify({ trackers }),
+    }),
+  saveCombatState: (
+    id: string,
+    payload: { playerCombatHp?: number | null; combatAdvantageDice?: number | null }
+  ) =>
+    jsonReq<Episode>(`/api/campaigns/${id}/episode/combat-state`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  // Episode Emergency Notes (3rd-level temporary memory, cleared on episode end)
+  saveEmergencyNotes: (id: string, notes: string) =>
+    jsonReq<Episode>(`/api/campaigns/${id}/episode/emergency-notes`, {
+      method: 'PUT',
+      body: JSON.stringify({ notes }),
     }),
 
   // XP & Progression

@@ -105,24 +105,181 @@ export function getScheduledEventDaysUntil(
   return null;
 }
 
+export interface ParsedInWorldDateTime {
+  day: number;
+  dateISO: string;
+  hour: number;
+  minute: number;
+  hasExplicitDay: boolean;
+  hasExplicitTime: boolean;
+}
+
+export function timelineTotalMinutes(
+  t: Pick<Timeline, 'currentDay' | 'currentHour' | 'currentMinute'>
+): number {
+  return (Math.max(1, t.currentDay) - 1) * 1440 + t.currentHour * 60 + t.currentMinute;
+}
+
+/**
+ * Single canonical parser for in-world date/time strings across episode start, endLimit,
+ * clock sync, and timeframe validation. Supports:
+ * - "Dia 2 — 08:00"
+ * - "15/03/2026 08:00" / "15/03/2026 (Dia 2) · 08:00"
+ * - "2026-03-15 08:00"
+ */
+export function parseInWorldDateTime(
+  timeline: Pick<Timeline, 'startDateISO' | 'currentDateISO' | 'currentDay' | 'currentHour' | 'currentMinute'>,
+  label: string
+): ParsedInWorldDateTime {
+  const text = (label ?? '').trim();
+  const dayMatch = text.match(/Dia\s+(\d+)/i);
+  const brDateMatch = text.match(/\b(\d{2})\/(\d{2})\/(\d{4})\b/);
+  const isoDateMatch = text.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
+
+  // Detect invalid clock literals like "25:99" explicitly instead of silently ignoring them
+  const rawColonMatch = text.match(/\b(\d{1,2}):(\d{2})\b/);
+  let hasExplicitTime = false;
+  let hour = timeline.currentHour;
+  let minute = timeline.currentMinute;
+  if (rawColonMatch) {
+    const h = Number(rawColonMatch[1]);
+    const m = Number(rawColonMatch[2]);
+    if (h < 0 || h > 23 || m < 0 || m > 59) {
+      throw new Error(`Horário inválido "${rawColonMatch[0]}". Use HH:mm (00:00 a 23:59).`);
+    }
+    hour = h;
+    minute = m;
+    hasExplicitTime = true;
+  }
+
+  let day = timeline.currentDay;
+  let dateISO = timeline.currentDateISO;
+  let hasExplicitDay = false;
+
+  const isoFromLabel = brDateMatch
+    ? `${brDateMatch[3]}-${brDateMatch[2]}-${brDateMatch[1]}`
+    : isoDateMatch
+      ? `${isoDateMatch[1]}-${isoDateMatch[2]}-${isoDateMatch[3]}`
+      : null;
+
+  if (dayMatch) {
+    day = Math.max(1, Number(dayMatch[1]));
+    hasExplicitDay = true;
+    if (isoFromLabel) {
+      dateISO = isoFromLabel;
+    } else if (/^\d{4}-\d{2}-\d{2}$/.test(timeline.startDateISO)) {
+      dateISO = addDaysToIso(timeline.startDateISO, day - 1);
+    } else {
+      dateISO = addDaysToIso(timeline.currentDateISO, day - timeline.currentDay);
+    }
+  } else if (isoFromLabel) {
+    dateISO = isoFromLabel;
+    hasExplicitDay = true;
+    const diffFromStart = /^\d{4}-\d{2}-\d{2}$/.test(timeline.startDateISO)
+      ? diffDaysIso(timeline.startDateISO, isoFromLabel)
+      : null;
+    if (diffFromStart !== null) {
+      day = Math.max(1, 1 + diffFromStart);
+    } else {
+      const diffFromCurrent = /^\d{4}-\d{2}-\d{2}$/.test(timeline.currentDateISO)
+        ? diffDaysIso(timeline.currentDateISO, isoFromLabel)
+        : null;
+      if (diffFromCurrent !== null) {
+        day = Math.max(1, timeline.currentDay + diffFromCurrent);
+      }
+    }
+  }
+
+  return { day, dateISO, hour, minute, hasExplicitDay, hasExplicitTime };
+}
+
+export function validateEpisodeTimeframe(
+  timeline: Pick<Timeline, 'startDateISO' | 'currentDateISO' | 'currentDay' | 'currentHour' | 'currentMinute'>,
+  timeframe: { startTime: string; endLimit: string }
+): { start: ParsedInWorldDateTime; end: ParsedInWorldDateTime; durationMinutes: number } {
+  const start = parseInWorldDateTime(timeline, timeframe.startTime);
+  const end = parseInWorldDateTime(timeline, timeframe.endLimit);
+  if (!start.hasExplicitTime || !end.hasExplicitTime) {
+    throw new Error('Timeframe do episódio precisa conter horários válidos no formato HH:mm em startTime e endLimit.');
+  }
+
+  let startDay = start.day;
+  let startDateISO = start.dateISO;
+  const endDay = end.hasExplicitDay ? end.day : startDay;
+  let endDateISO = end.dateISO;
+
+  // If startTime omitted its day (e.g. "21:00") while endLimit has an explicit day (e.g. "Dia 2 08:00"),
+  // and the campaign clock already crossed midnight into endDay, anchor startTime to endDay - 1 instead of
+  // falsely reinterpreting "21:00" as Day 2 21:00 > Day 2 08:00!
+  if (!start.hasExplicitDay && end.hasExplicitDay) {
+    const startTotalCurr = (startDay - 1) * 1440 + start.hour * 60 + start.minute;
+    const endTotalVal = (endDay - 1) * 1440 + end.hour * 60 + end.minute;
+    if (startTotalCurr > endTotalVal && endDay > 1) {
+      const prevDay = endDay - 1;
+      const startTotalPrev = (prevDay - 1) * 1440 + start.hour * 60 + start.minute;
+      if (startTotalPrev <= endTotalVal) {
+        startDay = prevDay;
+        startDateISO = /^\d{4}-\d{2}-\d{2}$/.test(timeline.startDateISO)
+          ? addDaysToIso(timeline.startDateISO, startDay - 1)
+          : addDaysToIso(timeline.currentDateISO, startDay - timeline.currentDay);
+      }
+    }
+  }
+
+  if (!end.hasExplicitDay) {
+    endDateISO = startDateISO;
+  }
+
+  const startTotal = (startDay - 1) * 1440 + start.hour * 60 + start.minute;
+  const endTotal = (endDay - 1) * 1440 + end.hour * 60 + end.minute;
+  if (endTotal < startTotal) {
+    throw new Error(
+      `Janela de tempo inválida: o limite (${timeframe.endLimit}) é anterior ao início (${timeframe.startTime}).`
+    );
+  }
+  return {
+    start: { ...start, day: startDay, dateISO: startDateISO },
+    end: { ...end, day: endDay, dateISO: endDateISO },
+    durationMinutes: endTotal - startTotal,
+  };
+}
+
+/**
+ * Validates and anchors any dayless startTime/endLimit strings (e.g. "21:00") to explicit
+ * canonical date + day labels ("14/03/2026 (Dia 1) · 21:00") so crossing midnight later
+ * can never shift the meaning of an episode's timeframe.
+ */
+export function anchorEpisodeTimeframe<T extends { startTime: string; endLimit: string }>(
+  timeline: Pick<Timeline, 'startDateISO' | 'currentDateISO' | 'currentDay' | 'currentHour' | 'currentMinute'>,
+  timeframe: T
+): T {
+  const { start, end } = validateEpisodeTimeframe(timeline, timeframe);
+  return {
+    ...timeframe,
+    startTime: start.hasExplicitDay
+      ? timeframe.startTime
+      : formatInWorldDate(start.dateISO, start.day, start.hour, start.minute),
+    endLimit: end.hasExplicitDay
+      ? timeframe.endLimit
+      : formatInWorldDate(end.dateISO, end.day, end.hour, end.minute),
+  };
+}
+
 export function extractDayRangeFromTimeframe(
-  timeline: Pick<Timeline, 'startDateISO' | 'currentDateISO' | 'currentDay'>,
+  timeline: Pick<Timeline, 'startDateISO' | 'currentDateISO' | 'currentDay' | 'currentHour' | 'currentMinute'>,
   timeframe?: { startTime?: string; endLimit?: string }
 ): { minDay: number; maxDay: number } {
-  const parseDay = (label?: string): number | null => {
+  const safeDay = (label?: string): number | null => {
     if (!label) return null;
-    const dayMatch = label.match(/Dia\s+(\d+)/i);
-    if (dayMatch) return Math.max(1, Number(dayMatch[1]));
-    const brDate = label.match(/\b(\d{2})\/(\d{2})\/(\d{4})\b/);
-    if (brDate && /^\d{4}-\d{2}-\d{2}$/.test(timeline.startDateISO)) {
-      const iso = `${brDate[3]}-${brDate[2]}-${brDate[1]}`;
-      const diff = diffDaysIso(timeline.startDateISO, iso);
-      if (diff !== null) return Math.max(1, 1 + diff);
+    try {
+      const parsed = parseInWorldDateTime(timeline, label);
+      return parsed.hasExplicitDay ? parsed.day : null;
+    } catch {
+      return null;
     }
-    return null;
   };
-  const s = parseDay(timeframe?.startTime);
-  const e = parseDay(timeframe?.endLimit);
+  const s = safeDay(timeframe?.startTime);
+  const e = safeDay(timeframe?.endLimit);
   const minDay = s ?? timeline.currentDay;
   const maxDay = Math.max(minDay, e ?? minDay, timeline.currentDay);
   return { minDay, maxDay };
@@ -215,8 +372,13 @@ function minuteOfDay(label: string) {
 }
 
 export function remainingMinutes(t: Timeline, end: string) {
-  const day = Number(end.match(/Dia\s+(\d+)/i)?.[1] ?? t.currentDay);
-  return Math.max(0, (day - t.currentDay) * 1440 + minuteOfDay(end) - t.currentHour * 60 - t.currentMinute);
+  const parsed = parseInWorldDateTime(t, end);
+  if (!parsed.hasExplicitTime) {
+    throw new Error('Horário inválido. Use HH:mm.');
+  }
+  const endTotal = (parsed.day - 1) * 1440 + parsed.hour * 60 + parsed.minute;
+  const nowTotal = timelineTotalMinutes(t);
+  return Math.max(0, endTotal - nowTotal);
 }
 
 export function applyKeeperTime(t: Timeline, day: number, time: string) {
@@ -230,25 +392,18 @@ export function syncTimelineFromString(
   timeString: string,
   locationName?: string
 ): Timeline {
-  const hourMin = timeString.match(/(\d{1,2}):(\d{2})/);
-  const dayMatch = timeString.match(/Dia\s+(\d+)/i);
-
-  const nextDay = dayMatch ? Math.max(1, Number(dayMatch[1])) : timeline.currentDay;
-  const dayDiff = nextDay - timeline.currentDay;
-  const nextDateISO = dayDiff !== 0 ? addDaysToIso(timeline.currentDateISO, dayDiff) : timeline.currentDateISO;
-  const nextHour = hourMin ? Math.min(23, Number(hourMin[1])) : timeline.currentHour;
-  const nextMinute = hourMin ? Math.min(59, Number(hourMin[2])) : timeline.currentMinute;
-  const nextTimeOfDay = `${pad2(nextHour)}:${pad2(nextMinute)}`;
+  const parsed = parseInWorldDateTime(timeline, timeString);
+  const nextTimeOfDay = `${pad2(parsed.hour)}:${pad2(parsed.minute)}`;
 
   return {
     ...timeline,
-    calendarLabel: `Dia ${nextDay}`,
-    currentDay: nextDay,
-    currentDateISO: nextDateISO,
-    currentHour: nextHour,
-    currentMinute: nextMinute,
+    calendarLabel: `Dia ${parsed.day}`,
+    currentDay: parsed.day,
+    currentDateISO: parsed.dateISO,
+    currentHour: parsed.hour,
+    currentMinute: parsed.minute,
     currentTimeOfDay: nextTimeOfDay,
-    currentInWorldDate: formatInWorldDate(nextDateISO, nextDay, nextHour, nextMinute),
+    currentInWorldDate: formatInWorldDate(parsed.dateISO, parsed.day, parsed.hour, parsed.minute),
     currentLocationName: locationName?.trim() || timeline.currentLocationName,
     updatedAt: new Date().toISOString(),
   };
@@ -259,25 +414,10 @@ export function syncTimelineForwardToEpisodeStart(
   startTimeString: string,
   locationName?: string
 ): Timeline {
-  const hourMin = startTimeString.match(/(\d{1,2}):(\d{2})/);
-  const dayMatch = startTimeString.match(/Dia\s+(\d+)/i);
-  const brDateMatch = startTimeString.match(/\b(\d{2})\/(\d{2})\/(\d{4})\b/);
-
-  let targetDay = timeline.currentDay;
-  if (dayMatch) {
-    targetDay = Math.max(1, Number(dayMatch[1]));
-  } else if (brDateMatch && /^\d{4}-\d{2}-\d{2}$/.test(timeline.startDateISO)) {
-    const iso = `${brDateMatch[3]}-${brDateMatch[2]}-${brDateMatch[1]}`;
-    const d = diffDaysIso(timeline.startDateISO, iso);
-    if (d !== null) targetDay = Math.max(1, 1 + d);
-  }
-
-  const targetHour = hourMin ? Math.min(23, Number(hourMin[1])) : timeline.currentHour;
-  const targetMinute = hourMin ? Math.min(59, Number(hourMin[2])) : timeline.currentMinute;
-  const delta =
-    (targetDay - timeline.currentDay) * 1440 +
-    (targetHour * 60 + targetMinute) -
-    (timeline.currentHour * 60 + timeline.currentMinute);
+  const parsed = parseInWorldDateTime(timeline, startTimeString);
+  const targetTotal = (parsed.day - 1) * 1440 + parsed.hour * 60 + parsed.minute;
+  const currentTotal = timelineTotalMinutes(timeline);
+  const delta = targetTotal - currentTotal;
 
   if (delta <= 0) {
     return timeline;

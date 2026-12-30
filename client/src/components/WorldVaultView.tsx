@@ -27,6 +27,7 @@ import {
   CANONICAL_LOCATION_EXAMPLES,
   CHARACTER_STATUS_LABELS,
   CHARACTER_SUBSTATUS_LABELS,
+  clampAffinityByFear,
   clampAttachment,
   computeRelationProfile,
   computeRequiredSuccesses,
@@ -2571,9 +2572,20 @@ export function WorldVaultView({ snapshot, onRefresh }: WorldVaultViewProps) {
                   const isRomantic = Boolean(r.isRomantic) || attachmentVal > 10;
 
                   const updateRel = async (patch: Record<string, unknown>) => {
-                    const updatedList = snapshot.relations.relations.map((item, i) =>
-                      i === rIdx ? { ...item, ...patch, updatedAt: new Date().toISOString() } : item
-                    );
+                    const updatedList = snapshot.relations.relations.map((item, i) => {
+                      if (i !== rIdx) return item;
+                      const merged = { ...item, ...patch, updatedAt: new Date().toISOString() };
+                      const nextFear = merged.fear ?? 0;
+                      const nextBaseAffinity =
+                        'affinity' in patch
+                          ? Number(patch.affinity ?? 0)
+                          : (merged.baseAffinity ?? merged.affinity ?? 0);
+                      return {
+                        ...merged,
+                        baseAffinity: nextBaseAffinity,
+                        affinity: clampAffinityByFear(nextBaseAffinity, nextFear),
+                      };
+                    });
                     await api.saveRelations(snapshot.meta.id, {
                       relations: updatedList,
                       updatedAt: new Date().toISOString(),
@@ -2591,7 +2603,20 @@ export function WorldVaultView({ snapshot, onRefresh }: WorldVaultViewProps) {
                     barCls: string;
                     signed?: boolean;
                   }> = [
-                    { key: 'affinity', label: 'Afinidade', val: affinityVal, min: -10, max: 10, color: 'text-pink-300', barCls: affinityVal >= 0 ? 'bg-pink-500' : 'bg-rose-600', signed: true },
+                    {
+                      key: 'affinity',
+                      label: profile.affinityCappedByFear
+                        ? `Afinidade (base ${profile.baseAffinity >= 0 ? `+${profile.baseAffinity}` : profile.baseAffinity} · teto +${profile.affinityCap})`
+                        : profile.affinityCap < 10
+                          ? `Afinidade (teto +${profile.affinityCap})`
+                          : 'Afinidade',
+                      val: profile.expressedAffinity,
+                      min: -10,
+                      max: 10,
+                      color: 'text-pink-300',
+                      barCls: affinityVal >= 0 ? 'bg-pink-500' : 'bg-rose-600',
+                      signed: true,
+                    },
                     { key: 'trust', label: 'Confiança', val: r.trust, min: -10, max: 10, color: 'text-emerald-300', barCls: r.trust >= 0 ? 'bg-emerald-500' : 'bg-rose-600', signed: true },
                     { key: 'tension', label: 'Tensão', val: r.tension, min: 0, max: 10, color: 'text-rose-300', barCls: 'bg-rose-500' },
                     { key: 'fear', label: 'Temor', val: fearVal, min: 0, max: 10, color: 'text-orange-300', barCls: 'bg-orange-500' },

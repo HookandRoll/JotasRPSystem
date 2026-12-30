@@ -158,6 +158,8 @@ export async function activateEpisode(
     await store.saveArc(id, { ...arc, status: 'active' });
     await store.saveEpisode(id, { ...episode, status: 'active' });
     await store.saveCampaignMeta({ ...meta, activeSeasonId: seasonId, activeArcId: arcId, activeEpisodeId: episodeId });
+    const tl = await store.getTimeline(id);
+    await store.saveTimeline(id, { ...tl, clockRevision: (tl.clockRevision ?? 0) + 1 });
     return store.getCampaignSnapshot(id);
   });
 }

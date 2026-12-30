@@ -114,16 +114,12 @@ async function streamOpenAICompatible(
   };
   if (isLocalLlamaServer) {
     // RP / Creative Writing sampler stack for llama-server calibrated for Portuguese subword tokens
-    // (dry_allowed_length=4 prevents breaking multi-token PT-BR words like "ombros"->"omitos"; XTC disabled for PT-BR safety)
+    // (DRY and XTC disabled: both corrupt PT-BR subwords like "brilmo"/"silênmcio" and [[NPC:...]] IDs)
     body.top_k = 40;
     body.top_p = 0.95;
     body.min_p = 0.05;
-    body.dry_multiplier = 0.5;
-    body.dry_base = 1.75;
-    body.dry_allowed_length = 4;
-    body.dry_penalty_last_n = 2048;
+    body.dry_multiplier = 0;
     body.xtc_probability = 0;
-    body.xtc_threshold = 0.1;
   }
 
   const res = await fetch(`${baseUrl}/chat/completions`, {
@@ -614,18 +610,30 @@ export async function completeStructuredJson<T>(
   const workingMessages = [...messages];
 
   for (let attempt = 0; attempt < 2; attempt++) {
+    let lastRaw = '';
     try {
-      const raw = await completeText(config, workingMessages, true);
-      const jsonStr = extractJsonString(raw);
+      lastRaw = await completeText(config, workingMessages, true);
+      const jsonStr = extractJsonString(lastRaw);
       const parsed = JSON.parse(jsonStr);
       return schema.parse(parsed);
     } catch (err) {
       if (!(err instanceof SyntaxError) && !(err instanceof Error && err.name === 'ZodError')) throw err;
       lastError = err;
       const errMsg = err instanceof Error ? err.message : String(err);
+      const trimmedRaw = lastRaw.trim();
+      if (trimmedRaw) {
+        const snippet =
+          trimmedRaw.length > 2500
+            ? `${trimmedRaw.slice(0, 2200)}\n...[truncado]...\n${trimmedRaw.slice(-250)}`
+            : trimmedRaw;
+        workingMessages.push({
+          role: 'assistant',
+          content: snippet,
+        });
+      }
       workingMessages.push({
         role: 'user',
-        content: `Sua resposta anterior falhou na validação JSON/Schema com o erro: ${errMsg}. Retorne APENAS um objeto JSON válido seguindo exatamente o schema solicitado, sem texto fora do JSON.`,
+        content: `Sua resposta anterior falhou na validação JSON/Schema com o erro: ${errMsg}. Corrija o JSON acima e retorne APENAS um objeto JSON válido seguindo exatamente o schema solicitado, sem texto fora do JSON.`,
       });
     }
   }

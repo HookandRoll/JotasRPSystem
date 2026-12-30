@@ -1,5 +1,5 @@
 import express, { type Request, type Response } from 'express';
-import { checkpointCommand, closeCommand, playCommand } from './agents/gameCommands.js';
+import { checkpointCommand, closeCommand, EpisodeVersionSchema, playCommand } from './agents/gameCommands.js';
 import { CampaignBusy } from './storage/campaignTransaction.js';
 import { localAccess, campaignAccess } from './localAccess.js';
 import { publicSettings, mergeSettings, mergeAgent } from './storage/secrets.js';
@@ -518,6 +518,10 @@ export function createApp(store: FileMemoryStore) {
           }
         }
 
+        timeline = {
+          ...timeline,
+          clockRevision: (timeline.clockRevision ?? 0) + 1,
+        };
         return store.saveTimeline(campaignId, timeline);
       });
 
@@ -961,8 +965,16 @@ export function createApp(store: FileMemoryStore) {
 
   app.put('/api/campaigns/:id/timeline', async (req, res, next) => {
     try {
+      const campaignId = getParam(req, 'id');
       const parsed = TimelineSchema.parse(req.body);
-      res.json(await store.saveTimeline(getParam(req, 'id'), parsed));
+      const saved = await store.transact(campaignId, async () => {
+        const current = await store.getTimeline(campaignId);
+        return store.saveTimeline(campaignId, {
+          ...parsed,
+          clockRevision: Math.max(current.clockRevision ?? 0, parsed.clockRevision ?? 0) + 1,
+        });
+      });
+      res.json(saved);
     } catch (err) {
       next(err);
     }
@@ -1229,17 +1241,78 @@ export function createApp(store: FileMemoryStore) {
           title: z.string().min(1),
           description: z.string().default(''),
           priority: z.enum(['must_happen', 'may_happen']).default('must_happen'),
+          arcId: z.string().min(1).optional(),
         })
         .parse(req.body);
-      const season = await store.getSeason(campaignId, seasonId);
-      const newSeed = PlotSeedSchema.parse({
-        id: `seed_${crypto.randomUUID().slice(0, 6)}`,
-        ...seedBody,
-        status: 'pending',
-        addedBy: 'player',
+      const savedSeason = await store.transact(campaignId, async () => {
+        const [meta, season] = await Promise.all([
+          store.getCampaignMeta(campaignId),
+          store.getSeason(campaignId, seasonId),
+        ]);
+        const newSeed = PlotSeedSchema.parse({
+          id: `seed_${crypto.randomUUID().slice(0, 6)}`,
+          title: seedBody.title,
+          description: seedBody.description,
+          priority: seedBody.priority,
+          status: 'pending',
+          addedBy: 'player',
+        });
+        season.plotSeeds.push(newSeed);
+        const saved = await store.saveSeason(campaignId, season);
+
+        // Link seed to target arc (or active/latest open arc for must_happen) so mid-season guaranteed seeds are never orphaned!
+        const targetArcId =
+          seedBody.arcId && season.arcOrder.includes(seedBody.arcId)
+            ? seedBody.arcId
+            : seedBody.priority === 'must_happen'
+              ? meta.activeSeasonId === seasonId && meta.activeArcId && season.arcOrder.includes(meta.activeArcId)
+                ? meta.activeArcId
+                : season.arcOrder[season.arcOrder.length - 1]
+              : undefined;
+        if (targetArcId) {
+          const targetArc = await store.getArc(campaignId, seasonId, targetArcId);
+          if (!targetArc.linkedSeedIds.includes(newSeed.id)) {
+            targetArc.linkedSeedIds = [...targetArc.linkedSeedIds, newSeed.id];
+            await store.saveArc(campaignId, targetArc);
+          }
+        }
+        return saved;
       });
-      season.plotSeeds.push(newSeed);
-      res.json(await store.saveSeason(campaignId, season));
+      res.json(savedSeason);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.patch('/api/campaigns/:id/seasons/:seasonId/seeds/:seedId', async (req, res, next) => {
+    try {
+      const campaignId = getParam(req, 'id');
+      const seasonId = getParam(req, 'seasonId');
+      const seedId = getParam(req, 'seedId');
+      const patch = z
+        .object({
+          status: z.enum(['pending', 'in_progress', 'resolved', 'discarded']).optional(),
+          priority: z.enum(['must_happen', 'may_happen']).optional(),
+          arcId: z.string().min(1).optional(),
+        })
+        .parse(req.body ?? {});
+      const savedSeason = await store.transact(campaignId, async () => {
+        const season = await store.getSeason(campaignId, seasonId);
+        const seed = season.plotSeeds.find((s) => s.id === seedId);
+        if (!seed) throw new Error('Plot Seed não encontrada.');
+        if (patch.status) seed.status = patch.status;
+        if (patch.priority) seed.priority = patch.priority;
+        const saved = await store.saveSeason(campaignId, season);
+        if (patch.arcId && season.arcOrder.includes(patch.arcId)) {
+          const arc = await store.getArc(campaignId, seasonId, patch.arcId);
+          if (!arc.linkedSeedIds.includes(seedId)) {
+            arc.linkedSeedIds = [...arc.linkedSeedIds, seedId];
+            await store.saveArc(campaignId, arc);
+          }
+        }
+        return saved;
+      });
+      res.json(savedSeason);
     } catch (err) {
       next(err);
     }
@@ -1268,6 +1341,51 @@ export function createApp(store: FileMemoryStore) {
         getParam(req, 'episodeId')
       );
       res.json({ summary });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/campaigns/:id/seasons/:seasonId/arcs/:arcId/episodes/:episodeId/context', async (req, res, next) => {
+    try {
+      const context = await store.getEpisodeContext(
+        getParam(req, 'id'),
+        getParam(req, 'seasonId'),
+        getParam(req, 'arcId'),
+        getParam(req, 'episodeId')
+      );
+      res.json({ context });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/campaigns/:id/seasons/:seasonId/arcs/:arcId/episodes/:episodeId/context/generate', async (req, res, next) => {
+    try {
+      const context = await orchestrator.generateEpisodeContextSummary(
+        getParam(req, 'id'),
+        getParam(req, 'seasonId'),
+        getParam(req, 'arcId'),
+        getParam(req, 'episodeId')
+      );
+      res.json({ context });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.put('/api/campaigns/:id/seasons/:seasonId/arcs/:arcId/episodes/:episodeId/context', async (req, res, next) => {
+    try {
+      const { context } = z.object({ context: z.string().max(12000) }).parse(req.body);
+      const cleaned = context.trim();
+      await store.saveEpisodeContext(
+        getParam(req, 'id'),
+        getParam(req, 'seasonId'),
+        getParam(req, 'arcId'),
+        getParam(req, 'episodeId'),
+        cleaned
+      );
+      res.json({ context: cleaned });
     } catch (err) {
       next(err);
     }
@@ -1331,11 +1449,14 @@ export function createApp(store: FileMemoryStore) {
 
   app.post('/api/campaigns/:id/play/undo', async (req, res, next) => {
     try {
-      const { mode } = z
-        .object({ mode: z.enum(['turn', 'narrator_only']).default('turn') })
+      const { mode, expected } = z
+        .object({
+          mode: z.enum(['turn', 'narrator_only']).default('turn'),
+          expected: EpisodeVersionSchema,
+        })
         .parse(req.body ?? {});
       const id = getParam(req, 'id');
-      const result = await orchestrator.undoLastTurn(id, mode);
+      const result = await orchestrator.undoLastTurn(id, mode, expected);
       res.json(result);
     } catch (err) {
       next(err);
@@ -1350,13 +1471,17 @@ export function createApp(store: FileMemoryStore) {
 
     try {
       const id = getParam(req, 'id');
-      const { instruction } = z
-        .object({ instruction: z.string().max(8000).optional() })
+      const { instruction, expected } = z
+        .object({
+          instruction: z.string().max(8000).optional(),
+          expected: EpisodeVersionSchema,
+        })
         .parse(req.body ?? {});
       const result = await orchestrator.regenerateLastNarratorReply(
         id,
         (token) => sendSse(res, 'token', { token }),
-        instruction?.trim() || undefined
+        instruction?.trim() || undefined,
+        expected
       );
       sendSse(res, 'done', result);
     } catch (err) {
@@ -1399,8 +1524,7 @@ export function createApp(store: FileMemoryStore) {
   app.post('/api/campaigns/:id/dice/discard', async (req, res, next) => {
     try {
       const { rollId } = z.object({ rollId: z.string().min(1) }).parse(req.body);
-      await rolls.discard(getParam(req, 'id'), rollId);
-      res.json({ ok: true });
+      res.json(await rolls.discard(getParam(req, 'id'), rollId));
     } catch (error) { next(error); }
   });
 
@@ -1445,6 +1569,55 @@ export function createApp(store: FileMemoryStore) {
         if (!s || !a || !e) throw new Error('Nenhum episódio ativo.');
         const ep = await store.getEpisode(campaignId, s, a, e);
         return store.saveEpisode(campaignId, { ...ep, combatTrackers: trackers });
+      });
+      res.json(updatedEpisode);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.put('/api/campaigns/:id/episode/combat-state', async (req, res, next) => {
+    try {
+      const campaignId = getParam(req, 'id');
+      const data = z
+        .object({
+          playerCombatHp: z.number().int().min(0).max(200).nullable().optional(),
+          combatAdvantageDice: z.number().int().min(0).max(6).nullable().optional(),
+        })
+        .parse(req.body);
+      const updatedEpisode = await store.transact(campaignId, async () => {
+        const meta = await store.getCampaignMeta(campaignId);
+        const { activeSeasonId: s, activeArcId: a, activeEpisodeId: e } = meta;
+        if (!s || !a || !e) throw new Error('Nenhum episódio ativo.');
+        const ep = await store.getEpisode(campaignId, s, a, e);
+        const nextEp = { ...ep };
+        if (data.playerCombatHp !== undefined) {
+          nextEp.playerCombatHp = data.playerCombatHp === null ? undefined : data.playerCombatHp;
+        }
+        if (data.combatAdvantageDice !== undefined) {
+          nextEp.combatAdvantageDice = data.combatAdvantageDice === null ? undefined : data.combatAdvantageDice;
+        }
+        return store.saveEpisode(campaignId, nextEp);
+      });
+      res.json(updatedEpisode);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ========================
+  // Episode Emergency Notes (3rd-Level Live Context — auto-cleared on episode end)
+  // ========================
+  app.put('/api/campaigns/:id/episode/emergency-notes', async (req, res, next) => {
+    try {
+      const campaignId = getParam(req, 'id');
+      const { notes } = z.object({ notes: z.string().max(6000) }).parse(req.body);
+      const updatedEpisode = await store.transact(campaignId, async () => {
+        const meta = await store.getCampaignMeta(campaignId);
+        const { activeSeasonId: s, activeArcId: a, activeEpisodeId: e } = meta;
+        if (!s || !a || !e) throw new Error('Nenhum episódio ativo.');
+        const ep = await store.getEpisode(campaignId, s, a, e);
+        return store.saveEpisode(campaignId, { ...ep, emergencyNotes: notes.trim() });
       });
       res.json(updatedEpisode);
     } catch (err) {

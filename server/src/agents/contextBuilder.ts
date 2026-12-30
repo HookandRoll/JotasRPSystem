@@ -1,5 +1,6 @@
 import type { CampaignSnapshot } from '../storage/fileStore.js';
 import type { NarrativeChronicle } from '../storage/scene.js';
+import { resolveScenePresence } from './scenePresence.js';
 import {
   extractDayRangeFromTimeframe,
   formatBrDate,
@@ -11,6 +12,7 @@ import {
   CHARACTER_SUBSTATUS_LABELS,
   computeRelationProfile,
   computeRequiredSuccesses,
+  computeYzeCombatMaxHp,
   getAttributeScaleLabel,
   LOCATION_ACCESS_LABELS,
   LOCATION_CATEGORY_LABELS,
@@ -20,6 +22,7 @@ import {
   THREAT_LEVEL_META,
   THREAT_TIER_META,
   type Arc,
+  type CharacterFile,
   type Episode,
   type Season,
   type TranscriptEntry,
@@ -30,6 +33,9 @@ export interface NarratorContextPack {
   arc: Arc;
   episode: Episode;
   contextText: string;
+  staticContextText: string;
+  dynamicContextText: string;
+  presentCharacters: CharacterFile[];
   stats: {
     charactersIncluded: number;
     mentionedOffScreenCharacters: number;
@@ -60,6 +66,43 @@ const GENERIC_LOCATION_WORDS = new Set([
   'verde', 'cinza', 'escura', 'escuro', 'leste', 'oeste', 'norte', 'sul', 'agua', 'lago',
   'mata', 'terra', 'jardim', 'setor', 'bloco', 'andar', 'nivel',
 ]);
+
+export function findMentionedSubLocations<T extends { id: string; name: string }>(
+  subLocations: T[],
+  activeSubId: string | undefined,
+  recentTexts: string[],
+  maxMatches = 2
+): T[] {
+  const haystack = normalizeForMatch(recentTexts.join(' \n '));
+  if (!haystack.trim()) return [];
+
+  const matched: T[] = [];
+  for (const sub of subLocations) {
+    if (activeSubId && sub.id === activeSubId) continue;
+    const fullName = normalizeForMatch(sub.name);
+    const baseName = fullName.split('(')[0].trim();
+    const tokens = baseName
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 4 && !GENERIC_LOCATION_WORDS.has(t));
+
+    let isMatch = false;
+    if (fullName.length >= 5 && haystack.includes(fullName)) {
+      isMatch = true;
+    } else if (baseName.length >= 5 && haystack.includes(baseName)) {
+      isMatch = true;
+    } else if (tokens.length >= 2) {
+      isMatch = tokens.slice(0, 2).every((tok) => new RegExp(`\\b${tok}\\b`).test(haystack));
+    } else if (tokens.length === 1 && tokens[0].length >= 5) {
+      isMatch = new RegExp(`\\b${tokens[0]}\\b`).test(haystack);
+    }
+
+    if (isMatch) {
+      matched.push(sub);
+      if (matched.length >= maxMatches) break;
+    }
+  }
+  return matched;
+}
 
 export function findMentionedOffScreenLocations<T extends { id: string; name: string }>(
   allLocations: T[],
@@ -301,6 +344,119 @@ export function filterPrivate(text: string, season: Season, episode: Episode) {
   return text;
 }
 
+const MEMORY_QUERY_STOPWORDS = new Set([
+  'para', 'como', 'esta', 'estou', 'voce', 'voces', 'eles', 'elas', 'isso', 'isto', 'aqui', 'onde',
+  'quem', 'quando', 'sobre', 'ainda', 'muito', 'mais', 'menos', 'tudo', 'nada', 'fazer', 'disse',
+  'fala', 'olho', 'olha', 'entao', 'depois', 'antes', 'agora', 'tambem', 'porque', 'mesmo', 'minha',
+  'meus', 'minhas', 'seus', 'suas', 'pelo', 'pela', 'pelos', 'pelas', 'esse', 'essa', 'esses', 'essas',
+  'aquele', 'aquela', 'este', 'esta', 'tinha', 'estava', 'foram', 'seria', 'pode', 'posso', 'quero',
+  'queria', 'acho', 'sabe', 'sabia', 'vamos', 'ficar', 'ficou', 'falar', 'falou', 'coisa', 'gente',
+  'tempo', 'forma', 'jeito', 'hoje', 'ontem', 'amanha', 'horas', 'minutos', 'nossa', 'nosso',
+]);
+
+const HIGH_VALUE_MEMORY_STEMS = [
+  'promet', 'combin', 'acord', 'juro', 'jurou', 'divida', 'trai', 'segred', 'chave', 'pista',
+  'plano', 'missao', 'contrato', 'codigo', 'senha', 'encontr', 'resgat', 'avis',
+];
+
+export interface RecalledNpcMemory {
+  characterId: string;
+  characterName: string;
+  memory: string;
+  score: number;
+}
+
+/**
+ * Deterministic on-demand deep recall over OLDER NPC memories (strictly excluding private `secrets`)
+ * that are no longer inside the short verbatim recent slice shown on the character card.
+ */
+export function findRelevantOlderNpcMemories(params: {
+  presentCharacters: CharacterFile[];
+  otherReferencedCharacters: CharacterFile[];
+  queryTexts: string[];
+  maxResults?: number;
+}): RecalledNpcMemory[] {
+  const { presentCharacters, otherReferencedCharacters, queryTexts, maxResults = 3 } = params;
+  const rawQuery = queryTexts.join(' ').trim();
+  if (!rawQuery) return [];
+
+  const norm = (s: string) =>
+    s
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+
+  const queryNorm = norm(rawQuery);
+  const queryTokens = Array.from(
+    new Set(
+      queryNorm
+        .split(' ')
+        .filter((t) => t.length >= 4 && !MEMORY_QUERY_STOPWORDS.has(t))
+    )
+  );
+  if (queryTokens.length === 0) return [];
+
+  const candidates: RecalledNpcMemory[] = [];
+  const scanCharacter = (ch: CharacterFile, recentSkip: number) => {
+    const olderCount = Math.max(0, ch.memories.length - recentSkip);
+    if (olderCount <= 0) return;
+    const olderSlice = ch.memories.slice(0, olderCount);
+    const charNameTokens = norm(ch.name)
+      .split(' ')
+      .filter((t) => t.length >= 4);
+    const charMentionedInQuery = charNameTokens.some((tok) => queryNorm.includes(tok));
+
+    for (const mem of olderSlice) {
+      const memNorm = norm(mem);
+      if (!memNorm) continue;
+      let matchedTokens = 0;
+      let score = 0;
+      for (const qt of queryTokens) {
+        if (charNameTokens.includes(qt)) continue; // Don't score solely on matching the NPC's own name
+        const stem = qt.length >= 6 ? qt.slice(0, qt.length - 1) : qt;
+        if (memNorm.includes(qt)) {
+          matchedTokens += 1;
+          score += qt.length >= 6 ? 3 : 2;
+        } else if (stem.length >= 5 && memNorm.includes(stem)) {
+          matchedTokens += 1;
+          score += 1.5;
+        }
+      }
+      if (matchedTokens === 0) continue;
+      const hasHighValueCue = HIGH_VALUE_MEMORY_STEMS.some((s) => memNorm.includes(s));
+      if (hasHighValueCue) score += 1.5;
+      if (charMentionedInQuery) score += 1.5;
+
+      // Require >= 2 distinct keyword matches, OR 1 strong keyword (>=5 chars) + character/cue relevance
+      if (matchedTokens >= 2 || (score >= 4 && (charMentionedInQuery || hasHighValueCue))) {
+        candidates.push({
+          characterId: ch.id,
+          characterName: ch.name,
+          memory: mem,
+          score,
+        });
+      }
+    }
+  };
+
+  for (const ch of presentCharacters) scanCharacter(ch, 5);
+  for (const ch of otherReferencedCharacters) scanCharacter(ch, 2);
+
+  candidates.sort((a, b) => b.score - a.score);
+  const picked: RecalledNpcMemory[] = [];
+  const seen = new Set<string>();
+  for (const cand of candidates) {
+    const key = `${cand.characterId}::${cand.memory}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    picked.push(cand);
+    if (picked.length >= maxResults) break;
+  }
+  return picked;
+}
+
 export function buildNarratorContextPack(
   snapshot: CampaignSnapshot,
   seasonId: string,
@@ -309,7 +465,8 @@ export function buildNarratorContextPack(
   transcript: TranscriptEntry[],
   previousEpisodeSummaries: Array<{ title: string; summary: string }>,
   activeEpisodeSummary = '',
-  chronicle?: NarrativeChronicle
+  chronicle?: NarrativeChronicle,
+  rollingEpisodeSummary = ''
 ): NarratorContextPack {
   const seasonEntry = snapshot.seasons.find((s) => s.season.id === seasonId);
   if (!seasonEntry) throw new Error(`Season não encontrada: ${seasonId}`);
@@ -321,34 +478,29 @@ export function buildNarratorContextPack(
   const activeLocId = episode.featuredLocationId || snapshot.worldState.activeLocationId;
   const activeLocation = snapshot.locations.find((l) => l.id === activeLocId) ?? snapshot.locations[0];
   const recentTurnTexts = transcript.slice(-4).map((t) => t.content);
-  const mentionedLocations = snapshot.locations.filter(
-    (l) => !activeLocation || l.id !== activeLocation.id
+  const hydratedOffScreenLocations = findMentionedOffScreenLocations(
+    snapshot.locations,
+    activeLocation?.id,
+    recentTurnTexts
   );
-  const hydratedOffScreenLocations =
-    mentionedLocations.length > 0
-      ? mentionedLocations.slice(0, 2)
-      : findMentionedOffScreenLocations(snapshot.locations, activeLocation?.id, recentTurnTexts);
 
-  const relevantChars = snapshot.characters.filter(
-    (c) =>
-      episode.featuredCharacterIds.includes(c.id) ||
-      (activeLocation && c.currentLocationId === activeLocation.id && c.status !== 'dead')
-  );
-  const includedChars =
-    relevantChars.length > 0
-      ? relevantChars
-      : snapshot.characters.filter((c) => c.status !== 'dead').slice(0, 6);
+  const presence = resolveScenePresence({
+    allCharacters: snapshot.characters,
+    episode,
+    activeLocation,
+    activeSubLocationId: snapshot.worldState.activeSubLocationId,
+    recentTranscript: transcript,
+  });
+  const includedChars = presence.presentCharacters;
+  const sameBuildingOtherRoomChars = presence.sameBuildingOtherRoomCharacters;
+  const featuredElsewhereChars = presence.featuredElsewhereCharacters;
+  const mentionedOffScreenChars = presence.mentionedOffScreenCharacters;
+  const mentionedDeceasedChars = presence.mentionedDeceasedCharacters;
+
   const presentIds = new Set(['player', ...includedChars.map((c) => c.id)]);
-
-  // On-Demand Dynamic Mention Retrieval: scan last 4 turns for any off-screen NPC mentioned in dialogue!
-  const mentionedOffScreenChars = findMentionedOffScreenCharacters(
-    snapshot.characters.filter((c) => c.status !== 'dead'),
-    presentIds,
-    recentTurnTexts,
-    includedChars
-  );
   const allRelevantEntityIds = new Set([
     ...presentIds,
+    ...featuredElsewhereChars.map((c) => c.id),
     ...mentionedOffScreenChars.map((c) => c.id),
   ]);
 
@@ -377,10 +529,29 @@ export function buildNarratorContextPack(
     return firstPara ? firstPara.slice(0, 320) : '';
   })();
 
+  const yzeCombatVitalityText = (() => {
+    if (snapshot.player.system !== 'hero_world_yze') return '';
+    const inCombatView =
+      episode.sceneMode !== 'normal' ||
+      (episode.combatTrackers?.length ?? 0) > 0 ||
+      episode.playerCombatHp !== undefined;
+    if (!inCombatView) return '';
+    const hpSpec = computeYzeCombatMaxHp(snapshot.player);
+    const curHp =
+      episode.playerCombatHp !== undefined
+        ? Math.min(hpSpec.maxHp, Math.max(0, episode.playerCombatHp))
+        : hpSpec.maxHp;
+    const advPart =
+      (episode.combatAdvantageDice ?? 0) > 0
+        ? ` | Vantagem Tática Acumulada: +${episode.combatAdvantageDice}d6 próx. rolagem`
+        : '';
+    return ` | HP de Combate: ${curHp}/${hpSpec.maxHp}${advPart}`;
+  })();
+
   const playerCoreLine =
     snapshot.player.system === 'lite_dnd'
       ? `Protagonista: ${snapshot.player.name} (${snapshot.player.archetype} Nv.${snapshot.player.level}) | PV ${snapshot.player.hp.current}/${snapshot.player.hp.max} | CA ${snapshot.player.ac} | Atributos: ${Object.entries(snapshot.player.attributes).map(([k, v]) => `${k} ${v}`).join(', ')}${customResText} | Condições: ${snapshot.player.conditions.join(', ') || 'Nenhuma'} | Inventário: ${snapshot.player.inventory.join(', ') || 'Vazio'}`
-      : `Protagonista: ${snapshot.player.name} ("${snapshot.player.codename}" — ${snapshot.player.archetype}) | Atributos: ${Object.entries(snapshot.player.attributes).map(([k, v]) => `${k} ${v.current}/${v.max}`).join(', ')} | ${snapshot.ruleSystem.powerDiceLabel}: ${snapshot.player.powers.map((p) => `${p.name} (${p.dice}d6)`).join(', ') || 'Nenhum'} | Stress: ${snapshot.player.stress} | Pontos Heroicos: ${snapshot.player.heroPoints}${customResText} | Condições: ${snapshot.player.conditions.join(', ') || 'Nenhuma'} | Inventário: ${snapshot.player.inventory.join(', ') || 'Vazio'}`;
+      : `Protagonista: ${snapshot.player.name} ("${snapshot.player.codename}" — ${snapshot.player.archetype}) | Atributos: ${Object.entries(snapshot.player.attributes).map(([k, v]) => `${k} ${v.current}/${v.max}`).join(', ')}${yzeCombatVitalityText} | ${snapshot.ruleSystem.powerDiceLabel}: ${snapshot.player.powers.map((p) => `${p.name} (${p.dice}d6)`).join(', ') || 'Nenhum'} | Stress: ${snapshot.player.stress} | Pontos Heroicos: ${snapshot.player.heroPoints}${customResText} | Condições: ${snapshot.player.conditions.join(', ') || 'Nenhuma'} | Inventário: ${snapshot.player.inventory.join(', ') || 'Vazio'}`;
 
   const playerDiaryEntries = snapshot.player.diary ?? [];
   const playerLatestMemories = (snapshot.player.latestDayMemories ?? []).filter((m) => m.trim());
@@ -411,18 +582,20 @@ export function buildNarratorContextPack(
   const customModules = snapshot.ruleSystem.ruleModules ?? [];
 
   // Scheduled Calendar Events:
-  // - Events due on the episode's active day window (or overdue pending) ALWAYS surface with a serious warning (including secret events, since the day has arrived!).
-  // - Future events only surface as gentle reminders if visibility === 'public' (strict Fog-of-War on 'secret' events!).
+  // - Events due on the CURRENT in-world day (or overdue pending) ALWAYS surface with a serious warning.
+  // - Secret events NEVER leak before timeline.currentDay arrives (even if an episode spans midnight!).
+  // - Future public events (including later days inside a multi-day episode) appear ONLY as public upcoming reminders.
   const dayRange = extractDayRangeFromTimeframe(snapshot.timeline, episode.timeframe);
+  const currentDay = snapshot.timeline.currentDay;
   const pendingScheduled = (snapshot.timeline.scheduledEvents ?? []).filter((e) => e.status === 'pending');
   const dueTodayEvents = pendingScheduled.filter((e) => {
     const resolved = resolveScheduledEventTiming(snapshot.timeline, e);
-    return resolved.targetDay <= dayRange.maxDay;
+    return resolved.targetDay <= currentDay;
   });
   const upcomingPublicEvents = pendingScheduled.filter((e) => {
     if (e.visibility === 'secret') return false;
     const resolved = resolveScheduledEventTiming(snapshot.timeline, e);
-    return resolved.targetDay > dayRange.maxDay;
+    return resolved.targetDay > currentDay;
   });
 
   const formatScheduledLine = (e: (typeof pendingScheduled)[number], includeCountdown: boolean) => {
@@ -444,17 +617,10 @@ export function buildNarratorContextPack(
   // NOTE: Intentionally excludes season.endGoal, plotSeeds, future arcs, and episode.directorSecretNotes!
   // ORDERING FOR GPU KV-CACHE STABILITY:
   // Static/episode-wide blocks come FIRST (so llama-server reuses the GPU KV Cache prefix across turns);
-  // turn-volatile / on-demand blocks (off-screen mentions, on-demand bestiary, dynamic relations) come LAST.
+  // turn-volatile / on-demand blocks (player mutable stats/resources, due-today alerts, room focus,
+  // combat trackers, off-screen mentions, deep memory recall, bestiary, dynamic relations) come LAST.
   const sections: string[] = [
     `# PACOTE DE CONTEXTO DO PRESENTE (FOG-OF-WAR ATIVO)`,
-    ...(dueTodayEvents.length > 0
-      ? [
-          `## ⚠️ AVISO SÉRIO — EVENTOS AGENDADOS PARA HOJE (SIGA OBRIGATORIAMENTE!)`,
-          `> ATENÇÃO NARRATOR: Estes eventos estão marcados no calendário da campanha para acontecer HOJE (ou pendentes imediatos). Conduza a narrativa para que eles aconteçam de forma natural dentro deste episódio, respeitando horário, local e consequências reais — NÃO ignore nem esqueça!`,
-          ...dueTodayEvents.map((e) => formatScheduledLine(e, false)),
-          ``,
-        ]
-      : []),
     `## Episódio Atual (Sem Spoilers de Arcos Futuros)`,
     `- **Campanha:** ${snapshot.meta.name} | Universo: ${snapshot.meta.universe} (${snapshot.meta.genre})`,
     `- **Sistema de Regras:** ${snapshot.ruleSystem.name}`,
@@ -556,6 +722,8 @@ export function buildNarratorContextPack(
     );
   }
 
+  const trimmedRollingSummary = rollingEpisodeSummary.trim();
+
   sections.push(
     ``,
     `## Estado do Mundo & Continuidade (KEEPER)`,
@@ -592,20 +760,27 @@ export function buildNarratorContextPack(
           .join(' | ')}`
       : '',
     ``,
-    `## Protagonista`,
-    playerBlock,
-    ``,
     `## Local Atual (Sem Segredos Privados do Local — Fog-of-War)`,
     activeLocation
       ? (() => {
           const subs = activeLocation.subLocations ?? [];
-          // Keep the full room directory in a fixed deterministic order so GPU KV Cache stays warm across room changes!
+          // Keep the room directory in a fixed deterministic order so GPU KV Cache stays warm across room changes!
+          // When a location has many rooms (> 6), keep the static prefix ultra-compact (index only) and hydrate full
+          // room details (objects, atmosphere, currentState) in the dynamic tail ONLY for the active room + mentioned rooms.
+          const compactDirectory = subs.length > 6;
           const subDirectoryBlock =
             subs.length > 0
               ? [
-                  `### Planta / Sub-Locais de ${activeLocation.name} (use estes detalhes reais sempre que o protagonista se mover pela área!)`,
+                  compactDirectory
+                    ? `### Mapa Compacto de Cômodos de ${activeLocation.name} (detalhes completos da sala atual e salas mencionadas estão no bloco "Salas em Foco" abaixo)`
+                    : `### Planta / Sub-Locais de ${activeLocation.name} (use estes detalhes reais sempre que o protagonista se mover pela área!)`,
                   ...subs.map((s) => {
                     const wing = s.floorOrWing ? ` [${s.floorOrWing}]` : '';
+                    if (compactDirectory) {
+                      const st = s.status && s.status !== 'intact' ? ` · Status: ${LOCATION_STATUS_LABELS[s.status]}` : '';
+                      const occ = s.typicalOccupants.length > 0 ? ` · Frequente: ${s.typicalOccupants.slice(0, 4).join(', ')}` : '';
+                      return `- **${s.name}**${wing} (${LOCATION_ACCESS_LABELS[s.accessLevel]}${st})${occ}`;
+                    }
                     const props = s.notableObjects.length > 0 ? ` · Objetos: ${s.notableObjects.join(', ')}` : '';
                     const state = s.currentState ? ` · Agora: ${s.currentState}` : '';
                     const occ = s.typicalOccupants.length > 0 ? ` · Frequente: ${s.typicalOccupants.join(', ')}` : '';
@@ -637,7 +812,7 @@ export function buildNarratorContextPack(
         })()
       : 'Local não especificado.',
     ``,
-    `## Fichas de Atuação dos NPCs Presentes (Sem Plot Armor — Atue fielmente como cada card!)`,
+    `## Fichas de Atuação dos NPCs Presentes na Cena Agora (Sem Plot Armor — Atue fielmente como cada card!)`,
     includedChars.length > 0
       ? includedChars
           .map((c) => {
@@ -657,6 +832,19 @@ export function buildNarratorContextPack(
             const statusLabel = CHARACTER_STATUS_LABELS[c.status ?? 'active'] ?? c.status;
             const subLabel = c.subStatus && c.subStatus !== 'available' ? CHARACTER_SUBSTATUS_LABELS[c.subStatus] : '';
             const statusSummary = [statusLabel, subLabel, c.subStatusNote?.trim()].filter(Boolean).join(' · ');
+            const directRel = snapshot.relations.relations.find(
+              (r) => r.fromId === c.id && r.toId === 'player'
+            );
+            const directRelLine = (() => {
+              if (!directRel) return '';
+              const prof = computeRelationProfile(directRel);
+              const tags = prof.uniqueTags.length > 0 ? ` · ${prof.uniqueTags.join(', ')}` : '';
+              const fmt = (n: number) => (n >= 0 ? `+${n}` : `${n}`);
+              const affLabel = prof.affinityCappedByFear
+                ? `Afinidade ${fmt(prof.expressedAffinity)} (base ${fmt(prof.baseAffinity)}, contida pelo temor ${directRel.fear ?? 0}/10)`
+                : `Afinidade ${fmt(prof.expressedAffinity)}`;
+              return `- **RELAÇÃO DIRETA ATUAL COM ${snapshot.player.name.toUpperCase()} (PESO MÁXIMO — SUPERA A FRIEZA/ACIDEZ PADRÃO DA FICHA!):** [${prof.archetype}${tags} | ${directRel.label}] (${affLabel}, Confiança ${fmt(directRel.trust)}, Respeito ${fmt(directRel.respect ?? 0)}, Apego ${directRel.attachment ?? 0}/${prof.attachmentCap}${directRel.isRomantic ? ' Romance' : ''}, Tensão ${directRel.tension}/10, Temor ${directRel.fear ?? 0}/10) — ${prof.behavioralDirective}${directRel.summary ? ` | Estado atual: ${directRel.summary}` : ''}`;
+            })();
             const lines = [
               `### ${c.name} (id: "${c.id}" | status: ${statusSummary} | papel: ${c.role})`,
               tlMeta && resolvedLvl
@@ -664,9 +852,10 @@ export function buildNarratorContextPack(
                 : '',
               statsLine,
               c.appearance ? `- **Aparência Física:** ${c.appearance}` : '',
-              c.personality ? `- **Personalidade:** ${c.personality}` : '',
+              c.personality ? `- **Personalidade Base (estilo/voz geral):** ${c.personality}` : '',
               c.speechStyle ? `- **Jeito de Falar / Voz:** ${c.speechStyle}` : '',
-              c.exampleDialogue ? `- **Exemplos de Fala:** ${c.exampleDialogue}` : '',
+              c.exampleDialogue ? `- **Exemplos de Fala (tom base com estranhos — adapte à Relação Direta abaixo!):** ${c.exampleDialogue}` : '',
+              directRelLine,
               c.powersOrTraits ? `- **Poderes / Habilidades:** ${c.powersOrTraits}` : '',
               c.weaknesses ? `- **Fraquezas:** ${c.weaknesses}` : '',
               c.actingSubtext
@@ -686,14 +875,75 @@ export function buildNarratorContextPack(
             return lines.filter(Boolean).join('\n');
           })
           .join('\n\n')
-      : '- Nenhum NPC catalogado nesta cena ainda.'
+      : '- Nenhum NPC fisicamente presente nesta sala/cena no momento (ambiente vazio ou protagonista sozinho).'
   );
 
-  // === DYNAMIC / ON-DEMAND TAIL (placed at end of contextPack so turn-to-turn changes do NOT invalidate the static GPU KV-cache prefix above!) ===
+  // === DYNAMIC / ON-DEMAND TAIL (sent in System 3 AFTER chat history so turn-to-turn changes NEVER invalidate the GPU KV-cache prefix OR the ~30k-token chat history!) ===
+  const dynamicSections: string[] = [];
+
+  if (trimmedRollingSummary && transcript.length > 0) {
+    const rollingBody =
+      trimmedRollingSummary.length > 3000
+        ? `${trimmedRollingSummary.slice(0, 2997).trim()}...`
+        : trimmedRollingSummary;
+    dynamicSections.push(
+      `## Memória Provisória do Início Deste Episódio (Trecho Fora da Janela — Keeper)`,
+      `> Acontecimentos mais antigos deste mesmo episódio que já saíram das últimas mensagens do chat (resumo provisório sem efeito em fichas; será consolidado no próximo Checkpoint SCM). Preserve todas as promessas, combinados, pistas e decisões abaixo:`,
+      rollingBody
+    );
+  }
+
+  dynamicSections.push(
+    ``,
+    `## Protagonista`,
+    playerBlock
+  );
+
+  if (dueTodayEvents.length > 0) {
+    dynamicSections.push(
+      ``,
+      `## ⚠️ AVISO SÉRIO — EVENTOS AGENDADOS PARA HOJE (SIGA OBRIGATORIAMENTE!)`,
+      `> ATENÇÃO NARRATOR: Estes eventos estão marcados no calendário da campanha para acontecer HOJE (ou pendentes imediatos). Conduza a narrativa para que eles aconteçam de forma natural dentro deste episódio, respeitando horário, local e consequências reais — NÃO ignore nem esqueça!`,
+      ...dueTodayEvents.map((e) => formatScheduledLine(e, false))
+    );
+  }
+
+  if (activeLocation && (activeLocation.subLocations?.length ?? 0) > 6) {
+    const subs = activeLocation.subLocations ?? [];
+    const activeSubId = snapshot.worldState.activeSubLocationId || undefined;
+    const activeSub = activeSubId ? subs.find((s) => s.id === activeSubId) : undefined;
+    const roomSearchTexts =
+      recentTurnTexts.length > 0
+        ? recentTurnTexts
+        : [episode.briefing, episode.openingScene].filter(Boolean);
+    const mentionedSubs = findMentionedSubLocations(subs, activeSub?.id, roomSearchTexts, 2);
+    const focusedSubs = [
+      ...(activeSub ? [{ sub: activeSub, tag: 'SALA ATUAL' }] : []),
+      ...mentionedSubs.map((sub) => ({ sub, tag: 'MENCIONADA NA CONVERSA' })),
+    ];
+    if (focusedSubs.length > 0) {
+      dynamicSections.push(
+        ``,
+        `## Salas em Foco de ${activeLocation.name} (Detalhes Completos Sob Demanda)`,
+        ...focusedSubs.map(({ sub, tag }) => {
+          const wing = sub.floorOrWing ? ` [${sub.floorOrWing}]` : '';
+          const statusPart = sub.status && sub.status !== 'intact' ? ` · Status: ${LOCATION_STATUS_LABELS[sub.status]}` : '';
+          const lines = [
+            `- **${sub.name}** (${tag}${wing} · ${LOCATION_ACCESS_LABELS[sub.accessLevel]}${statusPart})${sub.description ? `: ${sub.description}` : ''}`,
+            sub.atmosphere ? `  Clima: ${sub.atmosphere}` : '',
+            sub.currentState ? `  Estado atual: ${sub.currentState}` : '',
+            sub.notableObjects.length > 0 ? `  Objetos presentes: ${sub.notableObjects.join(' ; ')}` : '',
+            sub.typicalOccupants.length > 0 ? `  Frequente: ${sub.typicalOccupants.join(', ')}` : '',
+          ];
+          return lines.filter(Boolean).join('\n');
+        })
+      );
+    }
+  }
 
   const activeCombatTrackers = (episode.combatTrackers ?? []).filter((t) => t.status !== 'retreated');
   if (activeCombatTrackers.length > 0) {
-    sections.push(
+    dynamicSections.push(
       ``,
       `## Placar de Combate Ativo (Contador de Sucessos para Derrubar — OBEDEÇA RIGOROSAMENTE!)`,
       `> REGRA DE COMBATE: Um inimigo só cai ou é derrotado fisicamente quando seus sucessos acumulados atingem o total necessário (ou por fraqueza tática explícita). Se um oponente pesado (ex.: Juggernaut, Hulk) levou 2/12 sucessos, ele sente o impacto mas CONTINUA lutando e avançando!`,
@@ -706,14 +956,21 @@ export function buildNarratorContextPack(
               ? 'ABALADO / FERIDO (ainda de pé)'
               : 'ATIVO / DE PÉ (segue pressionando)';
         const conLabel = t.constitution ? ` · CON ${t.constitution}` : '';
+        const engageLabel =
+          t.status === 'defeated'
+            ? ''
+            : t.engaged === false
+              ? ' · [Sem contra-ataque direto]'
+              : ` · [Atacando: ${t.threatLevel + 2}d6]`;
+        const condLabel = t.conditions && t.conditions.length > 0 ? ` · Condições: ${t.conditions.join(', ')}` : '';
         const noteLabel = t.notes.trim() ? ` | Nota tática: ${t.notes.trim()}` : '';
-        return `- **${t.name}** [Tier ${t.threatLevel}/10${conLabel}]: **${t.currentSuccesses}/${t.requiredSuccesses} sucessos** (${stateTag})${noteLabel}`;
+        return `- **${t.name}** [Tier ${t.threatLevel}/10${conLabel}${engageLabel}]: **${t.currentSuccesses}/${t.requiredSuccesses} sucessos** (${stateTag})${condLabel}${noteLabel}`;
       })
     );
   }
 
   if (hydratedOffScreenLocations.length > 0) {
-    sections.push(
+    dynamicSections.push(
       ``,
       `## Locais Mencionados / Destinos na Memória (Carregados Sob Demanda — Sem Segredos Privados)`,
       `> Estes locais existem na memória da campanha e foram mencionados recentemente. Use estes detalhes reais caso os personagens falem sobre eles ou se desloquem até lá (respeitando tempo de deslocamento realista e informando o nome do local em <SCENE_STATE> ao chegarem).`,
@@ -735,8 +992,38 @@ export function buildNarratorContextPack(
     );
   }
 
+  if (sameBuildingOtherRoomChars.length > 0) {
+    dynamicSections.push(
+      ``,
+      `## Moradores em Outros Cômodos de ${activeLocation?.name || 'Local Atual'} (NÃO estão nesta sala)`,
+      `> ATENÇÃO: Estes NPCs estão no mesmo prédio, mas em OUTROS cômodos — NÃO ouvem esta conversa e NÃO devem entrar na sala sem deslocamento físico ou chamado explícito.`,
+      ...sameBuildingOtherRoomChars.map((c) => {
+        const subLabel = c.subStatus && c.subStatus !== 'available' ? CHARACTER_SUBSTATUS_LABELS[c.subStatus] : 'Disponível';
+        return `- **${c.name}** (id: "${c.id}" | ${subLabel}${c.subStatusNote ? ` · ${c.subStatusNote}` : ''})`;
+      })
+    );
+  }
+
+  if (featuredElsewhereChars.length > 0) {
+    dynamicSections.push(
+      ``,
+      `## Elenco Previsto do Episódio em Outro Local (Apoio Remoto / Não Presentes Fisicamente Aqui)`,
+      `> ATENÇÃO: Estes NPCs fazem parte do episódio, mas estão fisicamente em OUTRO local (ex.: apoio por rádio/base). NÃO faça eles aparecerem fisicamente na sala sem deslocamento explícito!`,
+      ...featuredElsewhereChars.map((c) => {
+        const statusTxt = [
+          CHARACTER_STATUS_LABELS[c.status ?? 'active'] ?? c.status,
+          c.subStatus && c.subStatus !== 'available' ? CHARACTER_SUBSTATUS_LABELS[c.subStatus] : '',
+          c.subStatusNote?.trim(),
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        return `- **[OUTRO LOCAL: ${c.currentLocationId || 'Distante'}] ${c.name}** (id: "${c.id}" | ${statusTxt} | ${c.role}): ${c.personality || c.appearance.slice(0, 140)}${c.speechStyle ? ` | Voz: ${c.speechStyle}` : ''}. Memórias recentes: ${c.memories.slice(-2).join(' | ') || '—'}`;
+      })
+    );
+  }
+
   if (mentionedOffScreenChars.length > 0) {
-    sections.push(
+    dynamicSections.push(
       ``,
       `## Personagens Mencionados na Conversa (FORA DE CENA — Carregados Sob Demanda)`,
       `> ATENÇÃO: Estes NPCs NÃO estão fisicamente na sala agora. NÃO teleporte eles para a cena sem causa lógica/temporal — use estes dados apenas para que os personagens presentes falem sobre eles com 100% de coerência!`,
@@ -750,6 +1037,34 @@ export function buildNarratorContextPack(
           .join(' · ');
         return `- **[FORA DE CENA] ${c.name}** [${statusTxt}] (${c.role} | Último local: ${c.currentLocationId || 'Desconhecido'}): ${c.personality || c.appearance.slice(0, 140)}. Memórias recentes: ${c.memories.slice(-2).join(' | ') || '—'}`;
       })
+    );
+  }
+
+  if (mentionedDeceasedChars.length > 0) {
+    dynamicSections.push(
+      ``,
+      `## Referências a Personagens Falecidos (MEMÓRIA — NÃO ESTÃO VIVOS EM CENA)`,
+      `> ATENÇÃO: Estes personagens estão MORTOS na continuidade da campanha. Use estes dados apenas como lembrança/referência no diálogo (salvo flashback explícito). JAMAIS os faça agir ou falar como vivos na cena atual!`,
+      ...mentionedDeceasedChars.map(
+        (c) =>
+          `- **[FALECIDO] ${c.name}** (${c.role}): ${c.personality || c.appearance.slice(0, 140)}. Últimas memórias: ${c.memories.slice(-2).join(' | ') || '—'}`
+      )
+    );
+  }
+
+  // On-Demand Deep NPC Memory Recall: retrieve up to 3 older memories (outside recent verbatim tail) relevant to the last 2 turns
+  const recalledOlderMemories = findRelevantOlderNpcMemories({
+    presentCharacters: includedChars,
+    otherReferencedCharacters: [...featuredElsewhereChars, ...mentionedOffScreenChars],
+    queryTexts: transcript.slice(-2).map((t) => t.content),
+    maxResults: 3,
+  });
+  if (recalledOlderMemories.length > 0) {
+    dynamicSections.push(
+      ``,
+      `## Lembranças Antigas Recuperadas Sob Demanda (Memória Profunda dos NPCs)`,
+      `> Memórias mais antigas dos personagens envolvidos que correspondem diretamente ao assunto deste turno (use apenas o que cada personagem realmente vivenciou):`,
+      ...recalledOlderMemories.map((m) => `- **[${m.characterName}]** ${m.memory}`)
     );
   }
 
@@ -782,7 +1097,7 @@ export function buildNarratorContextPack(
       }
       return names.size > 0 ? Array.from(names).join(', ') : 'Independente / Geral';
     };
-    sections.push(
+    dynamicSections.push(
       ``,
       `## Bestiário de Capangas & Tropas Relevantes (Carregado Sob Demanda — Use para inimigos básicos sem precisar criar fichas de NPC!)`,
       ...relevantBestiary.map((b) => {
@@ -813,7 +1128,7 @@ export function buildNarratorContextPack(
       ['player', snapshot.player.name],
       ...snapshot.characters.map((c) => [c.id, c.name] as [string, string]),
     ]);
-    sections.push(
+    dynamicSections.push(
       ``,
       `## Dinâmica Interpessoal dos Atores do Episódio (6 Eixos & Arquétipos Únicos — Considere desde o início!)`,
       ...prioritizedRelations.map((r) => {
@@ -822,18 +1137,27 @@ export function buildNarratorContextPack(
         const toName = nameById.get(r.toId) ?? r.toId;
         const tagsStr = profile.uniqueTags.length > 0 ? ` · ${profile.uniqueTags.join(', ')}` : '';
         const fmt = (n: number) => (n >= 0 ? `+${n}` : `${n}`);
-        return `- **${fromName} → ${toName}** [${profile.archetype}${tagsStr} | ${r.label}]: Afinidade ${fmt(r.affinity ?? 0)}, Confiança ${fmt(r.trust)}, Tensão ${r.tension}/10, Temor ${r.fear ?? 0}/10, Respeito ${fmt(r.respect ?? 0)}, Apego ${r.attachment ?? 0}/${profile.attachmentCap}${r.isRomantic ? ' (Romance)' : ''}. ${r.summary}`;
+        const affPart = profile.affinityCappedByFear
+          ? `Afinidade ${fmt(profile.expressedAffinity)} (base ${fmt(profile.baseAffinity)}, contida pelo temor)`
+          : `Afinidade ${fmt(profile.expressedAffinity)}`;
+        const directiveNote = r.toId === 'player' ? ` → Postura: ${profile.behavioralDirective}` : '';
+        return `- **${fromName} → ${toName}** [${profile.archetype}${tagsStr} | ${r.label}]: ${affPart}, Confiança ${fmt(r.trust)}, Tensão ${r.tension}/10, Temor ${r.fear ?? 0}/10, Respeito ${fmt(r.respect ?? 0)}, Apego ${r.attachment ?? 0}/${profile.attachmentCap}${r.isRomantic ? ' (Romance)' : ''}. ${r.summary}${directiveNote}`;
       })
     );
   }
 
-  const contextText = filterPrivate(sections.filter(Boolean).join('\n'), seasonEntry.season, episode);
+  const staticContextText = filterPrivate(sections.filter(Boolean).join('\n'), seasonEntry.season, episode);
+  const dynamicContextText = filterPrivate(dynamicSections.filter(Boolean).join('\n'), seasonEntry.season, episode);
+  const contextText = [staticContextText, dynamicContextText].filter(Boolean).join('\n\n');
 
   return {
     season: seasonEntry.season,
     arc: arcEntry.arc,
     episode,
     contextText,
+    staticContextText,
+    dynamicContextText,
+    presentCharacters: includedChars,
     stats: {
       charactersIncluded: includedChars.length,
       mentionedOffScreenCharacters: mentionedOffScreenChars.length,

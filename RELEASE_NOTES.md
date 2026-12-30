@@ -1,3 +1,48 @@
+# Release `v0.3.0` — Combate Determinístico YZE, KV-Cache GPU, Campanha Longa & Blindagem Completa
+
+Terceira release do **RolePlayingSystem** (`v0.3.0`), entregando o **sistema de combate determinístico player-facing** com contra-ataque automático e HP de combate, **otimização real de KV-Cache GPU**, **evoluções de campanha longa** (resumo deslizante do Keeper, busca em memórias antigas, notas de emergência e afinidade base vs. expressa), além de **mais de 20 correções críticas de integridade, presença física, tempo e SCM** (**120 testes automatizados passando**).
+
+---
+
+## Novidades da `v0.3.0`
+
+### 1. Combate Determinístico Player-Facing (Year Zero Engine)
+- **Painel de Combate acima do Dice Roller (`CombatSidebarPanel.tsx`, `PlayView.tsx`):** o placar de inimigos saiu do topo do chat e foi acoplado na barra lateral direita logo acima do Dice Roller. Clicar em um inimigo ativo destaca o card como **Alvo Ativo**, e cada inimigo possui toggle individual de contra-ataque (`🔥 Xd6` ↔ `⏸ Pausa`).
+- **Motor Determinístico no Servidor (`server/src/rules/combatEngine.ts`, `shared/src/rules.ts`, `shared/src/world.ts`):**
+  - **Vida Total do Protagonista (barra única):** calculada automaticamente por `2 × Constituição + max(Força, Agilidade) + 2 × Vigor` (`computeYzeCombatMaxHp`). Ao atingir `0 HP`, dispara alerta crítico de incapacitação/risco letal (sem resetar a barra por ponto de Constituição).
+  - **Contra-ataque automático dos inimigos:** todo inimigo vivo e engajado rola automaticamente **`(Threat Tier + 2) d6`** (dados base) no momento da confirmação; inimigos derrotados no ataque do jogador não contra-atacam.
+  - **Vida dos inimigos (`computeRequiredSuccesses`):** simplificada para **`Threat Tier × 2`** sucessos para derrubar.
+  - **Intenções de turno no Dice Roller (`DiceRollerPanel.tsx`):** seletor rápido entre **Atacar**, **Regenerar** (`+2 HP` por sucesso antes do contra-ataque inimigo, com auto-preset de `Constituição + Vigor + poder de cura`), **Defender** (`-1` acerto inimigo por sucesso) e **Narrativo** (com opção de contra-ataque).
+  - **Stunts mecânicos reais no servidor:** `Dano / Impacto Extra` (`+1` no alvo), `Derrubar/Desarmar` e `Agarrar/Imobilizar` (`-2d6` no contra-ataque daquele alvo + tag de condição no card), `Reposicionar/Cobertura` (`-1` acerto recebido), `Vantagem (+1d6 próx. ação)` (salva e pré-aplicada na próxima rolagem), `Recuperar Fôlego` (`-1 Stress`) e `Informação Extra`.
+  - **Modo "Registrar Stats e Escrever Minha Narração":** registrar a rolagem sem chamar o Narrator já resolve o combate e exibe os `d6` inimigos no chat; quando o jogador envia sua própria narração logo em seguida, o servidor vincula a resolução automaticamente (sem re-rolar inimigos e bloqueando dano duplicado em `<COMBAT_UPDATE>`).
+  - **Proteção anti-misclick, anti-duplicação e Undo:** staging/descarte nunca rola inimigos; **Refazer Resposta** reaproveita a resolução congelada sem re-rolar inimigos; `<COMBAT_UPDATE>` duplicado do LLM para dano do jogador é zerado automaticamente (preservando reforços e acertos de aliados `"source":"ally"`); e o Undo da entrada `roll_result` reverte placar, HP e Vantagem via recibo.
+
+### 2. Otimização de KV-Cache GPU & Qualidade de Narração Local (PT-BR)
+- **Separação física de prefixo estático vs. cauda volátil (`contextBuilder.ts`, `orchestrator.ts`):** `messages[1]` (`staticContextText`) agora carrega apenas os blocos estáveis do episódio (regras, lore, crônica, checkpoint, estado base do mundo, local e fichas dos presentes), enquanto todos os blocos voláteis de turno (Protagonista/HP/Stress, Placar de Combate, Memória Provisória, Salas em Foco, Menções `[FORA DE CENA]`, Lembranças Sob Demanda, Bestiário e Relações Dinâmicas) vão no **`System 3` após o histórico do chat** — evitando invalidar ~30k tokens de histórico em cache a cada turno de combate.
+- **Janela de histórico em blocos (`computeStableTranscriptWindowStart`):** janela de `60` entradas com corte em blocos de `12` (`72, 84, 96…`), mantendo o prefixo do histórico idêntico por **11 de cada 12 turnos** sem quebrar pares `roll_request`/`roll_result`.
+- **Detector de repetição narrativa (`server/src/agents/narrativeRepetition.ts`):** identifica aberturas ou frases/gestos repetidos nas últimas respostas e injeta lembrete pontual de variação no turno.
+- **Ajuste de samplers locais (`llmClient.ts`, `package.json`):** DRY desativado (`dry_multiplier: 0`) e temperatura padrão do Narrator ajustada para `0.7`, eliminando palavras corrompidas e quebras de tags em português.
+
+### 3. Evolução de Campanha Longa, Relações & Direção (GMD / Keeper / SCM)
+- **Relações — Afinidade Base vs. Expressa & Arquétipos sob Temor (`shared/src/world.ts`, `fileStore.ts`, `WorldVaultView.tsx`):** `baseAffinity` é preservada separadamente de `affinity` (afinidade expressa sob teto de temor), tornando o efeito reversível quando o medo recua. Aliados leais sob temor ou tensão passam a receber **`Aliado Leal (Amedrontado)`** e **`Aliado Leal em Tensão`** em vez de `Rivalidade Amigável`.
+- **Resumo Provisório Deslizante do Keeper (`orchestrator.ts`, `prompts.ts`):** para episódios muito longos (>60 entradas), resume incrementalmente apenas blocos de `>= 10` entradas que saíram da janela ativa, com teto estrito de **3.000 caracteres**, sem alterar fichas, sem travar Undo e limpo automaticamente no Checkpoint SCM.
+- **Busca sob demanda em memórias antigas de NPCs (`findRelevantOlderNpcMemories`):** recupera até 3 lembranças antigas relevantes às últimas mensagens sem jamais expor `secrets`.
+- **Notas de Emergência (3º Nível) & Contexto Editável por Episódio (`app.ts`, `PlayView.tsx`, `SeasonsView.tsx`):** instruções temporárias injetadas em todo turno do episódio (auto-limpas ao encerrar) e visualização/edição de dossiê de contexto por episódio.
+- **GMD enriquecido + alinhamento no Gate de Arco:** o GMD agora recebe `status`/`subStatus`/`subStatusNote`/`currentLocationId` dos NPCs, notas privadas acumuladas e o objetivo do próximo arco; quando o gate retém a transição de arco, `briefing`, `openingScene` e `focusBeats` são realinhados ao arco ativo.
+
+### 4. Blindagem de Integridade, Presença Física, Relógio, SCM & UX
+- **Undo/Redo com integridade total (`orchestrator.ts`, `rollSession.ts`, `gameCommands.ts`, `PlayView.tsx`):** bloqueio enquanto existe `stagedRoll` pendente, descarte seguro de rolagens órfãs reportando custos reais mantidos na ficha (`retainedCosts` ciente de `banesNegated`), validação obrigatória de `expected: EpisodeVersion`, reversão por alvo (`combatTargetDiffs`) preservando edições e notas manuais, e correção de sobre-cura em `negatePushBanes`.
+- **Presença física unificada (`server/src/agents/scenePresence.ts`, `scene.ts`, `contextBuilder.ts`):** fonte única separando presentes, outros cômodos, elenco remoto, `[FORA DE CENA]` e `[FALECIDO]` — salas vazias não recebem mais backfill de 6 NPCs e menções em diálogo nunca puxam ausentes para `<INTERNAL_STATE>`.
+- **Relógio & Timekeeper blindados (`timeEngine.ts`, `orchestrator.ts`):** `clockRevision` monotônico, validação de episódio ativo + lote completo + monotonicidade em `reconcileTurnClockWithKeeper`, conversor único `parseInWorldDateTime` + `anchorEpisodeTimeframe` + `validateEpisodeTimeframe` corrigindo viradas de meia-noite, e Fog-of-War de eventos secretos pelo `currentDay`.
+- **SCM consistente em múltiplos lotes (`fileStore.ts`, `orchestrator.ts`, `characterMatcher.ts`):** catálogo vivo relido entre lotes de 24k, deduplicação conservadora de locais (preservando homônimos em bairros distintos e remapeando `currentLocationId` para o ID canônico), aliases de títulos/patentes, deltas sequenciais por par preservando históricos e teto real de `+3`/`-3` por episódio.
+- **Plot Seeds `must_happen`, XP, Retry JSON & UI:** vinculação automática de seeds ao arco, verificação no último arco e botões `Resolver / Cancelar / Reabrir` em `SeasonsView.tsx`; trava de `evaluateCampaignXp` exigindo episódio concluído; `completeStructuredJson` reenviando o trecho JSON inválido (≤2.500 chars) no retry; sinalização de parâmetros controlados por CLI (`agy_cli`/`codex_cli`) em `SettingsView.tsx`; e barra lateral retrátil em `App.tsx`.
+
+---
+
+**Verificação:** `npm run typecheck` OK · `npm run build` OK · `npm test` **120/120 testes passando** em 8 suítes (`arquitetura`, `engine`, `integridade`, `memoria`, `narrativeRepetition`, `bloco1_bloco2_fixes`, `bloco3_long_campaign`, `bloco4_deterministic_combat`).
+
+---
+
 # Release `v0.2.0` — Crônica Hierárquica, Combate YZE & Endurecimento do Narrator
 
 Segunda release do **RolePlayingSystem** (`v0.2.0`), consolidando a evolução de regras/combate/XP, a **crônica hierárquica em 3 camadas (Episódios → Arcos → Seasons)**, blindagem de checkpoints e deduplicação do SCM, além de ajustes de estilo e samplers para LLMs locais em português (**67 testes automatizados passando**).

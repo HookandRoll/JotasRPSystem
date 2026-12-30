@@ -21,16 +21,15 @@ import {
   Sparkles,
   Trash2,
   User,
+  Zap,
 } from 'lucide-react';
 import {
   computeRelationProfile,
-  computeRequiredSuccesses,
+  computeYzeCombatMaxHp,
   LOCATION_ACCESS_LABELS,
   LOCATION_SCOPE_LABELS,
   LOCATION_STATUS_LABELS,
-  resolveThreatLevel,
   SCENE_MODE_META,
-  type CombatTargetTracker,
   type PipelineStepResult,
   type RollRequest,
   type RollResult,
@@ -40,6 +39,7 @@ import {
   type EpisodeVersion,
 } from '@rps/shared';
 import { api, type CampaignSnapshot, type ContextPackResponse } from '../api';
+import { CombatSidebarPanel } from './CombatSidebarPanel';
 import { DiceRollerPanel } from './DiceRollerPanel';
 
 interface PlayViewProps {
@@ -334,17 +334,17 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
   const [clockTimeInput, setClockTimeInput] = useState(snapshot.timeline.currentTimeOfDay || '09:00');
   const [speakerRelationsOpen, setSpeakerRelationsOpen] = useState(false);
   const [combatDrawerOpen, setCombatDrawerOpen] = useState(false);
-  const [combatBusy, setCombatBusy] = useState(false);
-  const [combatPresetPick, setCombatPresetPick] = useState('');
-  const [combatCustomName, setCombatCustomName] = useState('');
-  const [combatCustomTier, setCombatCustomTier] = useState(3);
-  const [combatCustomCon, setCombatCustomCon] = useState(3);
-  const [lastRollSuccesses, setLastRollSuccesses] = useState<number>(0);
+  const [selectedCombatTargetId, setSelectedCombatTargetId] = useState<string | null>(null);
   const [generatingPortrait, setGeneratingPortrait] = useState(false);
 
   // Guided Redo (regenerate last narrator reply with explicit correction instruction)
   const [redoPromptOpen, setRedoPromptOpen] = useState(false);
   const [redoInstruction, setRedoInstruction] = useState('');
+
+  // 3rd-level Emergency Notes (temporary per episode, auto-cleared when episode ends)
+  const [emergencyDrawerOpen, setEmergencyDrawerOpen] = useState(false);
+  const [emergencyDraft, setEmergencyDraft] = useState('');
+  const [emergencySaving, setEmergencySaving] = useState(false);
 
   // Episode Opening Command state (Narrator starts episode under Fog-of-War!)
   const [openingTheme, setOpeningTheme] = useState('');
@@ -518,6 +518,32 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
     onTurn,
   ]);
 
+  const activeEpisodeId = activeInfo?.episode.id ?? '';
+  const activeEpisodeEmergencyNotes = activeInfo?.episode.emergencyNotes ?? '';
+  useEffect(() => {
+    setEmergencyDraft(activeEpisodeEmergencyNotes);
+  }, [activeEpisodeId, activeEpisodeEmergencyNotes]);
+
+  async function handleSaveEmergencyNotes(nextNotes: string) {
+    setEmergencySaving(true);
+    setError(null);
+    try {
+      const cleaned = nextNotes.trim();
+      await api.saveEmergencyNotes(snapshot.meta.id, cleaned);
+      setEmergencyDraft(cleaned);
+      setStatusBanner(
+        cleaned
+          ? 'Notas de Emergência (3º nível) salvas — serão lidas pelo Narrator em todo turno deste episódio.'
+          : 'Notas de Emergência limpas.'
+      );
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao salvar Notas de Emergência');
+    } finally {
+      setEmergencySaving(false);
+    }
+  }
+
   const dueTodayScheduledEvents = useMemo(() => {
     const list = snapshot.timeline.scheduledEvents ?? [];
     return list.filter((ev) => {
@@ -593,6 +619,179 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
       }
 
       if (entry.role === 'roll_result') {
+        const yzeCombat =
+          entry.rollResult?.system === 'hero_world_yze' ? entry.rollResult.combatResolution : undefined;
+        if (yzeCombat && entry.rollResult?.system === 'hero_world_yze') {
+          const r = entry.rollResult;
+          const actionLabel =
+            yzeCombat.action === 'attack'
+              ? yzeCombat.areaAttack
+                ? '⚔ ATAQUE EM ÁREA'
+                : '⚔ ATAQUE'
+              : yzeCombat.action === 'heal'
+                ? '💚 REGENERAÇÃO'
+                : yzeCombat.action === 'defend'
+                  ? '🛡 DEFESA'
+                  : '🎯 AÇÃO EM COMBATE';
+          return (
+            <div
+              key={entry.id}
+              className={`mx-auto max-w-2xl rounded-xl border px-4 py-3 text-xs space-y-2 shadow-md ${
+                yzeCombat.playerBroken || yzeCombat.heavyBlowTriggered
+                  ? 'border-rose-500/60 bg-rose-950/30 text-slate-100'
+                  : 'border-emerald-500/35 bg-[#0e1918] text-slate-100'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="rounded bg-indigo-500/25 px-2 py-0.5 font-mono text-[10px] font-bold text-indigo-200">
+                    {actionLabel}
+                  </span>
+                  <span className="font-semibold text-slate-100">{r.reason}</span>
+                  {r.pushed && (
+                    <span className="rounded bg-orange-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-orange-300">
+                      PUSH
+                    </span>
+                  )}
+                </div>
+                <span
+                  className={`font-mono font-bold ${
+                    r.successes > 0 ? 'text-emerald-300' : 'text-rose-300'
+                  }`}
+                >
+                  {r.successes} sucesso{r.successes === 1 ? '' : 's'}
+                </span>
+              </div>
+
+              {/* Player Action Outcomes */}
+              <div className="space-y-1 text-[11px]">
+                {yzeCombat.targetHits.map((t) => (
+                  <div key={t.targetId} className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-900/70 px-2.5 py-1">
+                    <span className="text-slate-200">
+                      → <strong>{t.targetName}</strong>{' '}
+                      <span className={t.successesApplied > 0 ? 'font-mono font-bold text-emerald-300' : 'font-mono text-slate-400'}>
+                        +{t.successesApplied}
+                      </span>
+                      {t.appliedConditions.length > 0 && (
+                        <span className="ml-1.5 rounded bg-violet-500/20 px-1.5 py-0.5 text-[10px] text-violet-200">
+                          {t.appliedConditions.join(', ')}
+                        </span>
+                      )}
+                    </span>
+                    <span className="font-mono text-[10px]">
+                      {t.newSuccesses}/{t.requiredSuccesses}{' '}
+                      <strong
+                        className={
+                          t.defeatedNow
+                            ? 'text-emerald-300'
+                            : t.newStatus === 'staggered'
+                              ? 'text-amber-300'
+                              : 'text-rose-300'
+                        }
+                      >
+                        ({t.defeatedNow ? 'DERROTADO!' : t.newStatus === 'staggered' ? 'Abalado' : 'De pé'})
+                      </strong>
+                    </span>
+                  </div>
+                ))}
+
+                {yzeCombat.action === 'heal' && (
+                  <div className="rounded-lg bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-1 text-emerald-200">
+                    💚 Regeneração aplicada: <strong>+{yzeCombat.healedHp} HP</strong>
+                  </div>
+                )}
+
+                {(yzeCombat.defenseBlockedHits > 0 || yzeCombat.coverBlockedHits > 0) && (
+                  <div className="rounded-lg bg-cyan-500/15 border border-cyan-500/30 px-2.5 py-1 text-cyan-200">
+                    🛡 Mitigação neste turno:{' '}
+                    {yzeCombat.defenseBlockedHits > 0 && <strong>-{yzeCombat.defenseBlockedHits} defesa </strong>}
+                    {yzeCombat.coverBlockedHits > 0 && <strong>-{yzeCombat.coverBlockedHits} cobertura</strong>}
+                  </div>
+                )}
+
+                {yzeCombat.advantageGrantedDice > 0 && (
+                  <div className="rounded-lg bg-cyan-500/10 px-2.5 py-1 text-cyan-300">
+                    ✨ Stunt Vantagem: <strong>+{yzeCombat.advantageGrantedDice}d6</strong> prontos para a próxima rolagem
+                  </div>
+                )}
+              </div>
+
+              {/* Enemy Automatic Counter-Attack Rolls */}
+              {yzeCombat.enemyRolls.length > 0 && (
+                <div className="space-y-1.5 border-t border-slate-800/90 pt-2">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-orange-300">
+                    Contra-ataque Inimigo (Dados Base = Threat Tier + 2)
+                  </div>
+                  {yzeCombat.enemyRolls.map((e) => (
+                    <div
+                      key={e.targetId}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[#160f1a] border border-rose-500/20 px-2.5 py-1.5"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-semibold text-rose-100">{e.targetName}</span>
+                        <span className="font-mono text-[10px] text-slate-400">
+                          {e.skippedReason ? e.skippedReason : `${e.baseDice}d6${e.penaltyDice > 0 ? ` (-${e.penaltyDice} stunt)` : ''}`}
+                        </span>
+                      </div>
+                      {!e.skippedReason && (
+                        <div className="flex flex-wrap items-center gap-1">
+                          {e.dice.map((d, idx) => (
+                            <span
+                              key={idx}
+                              className={`inline-flex h-5 w-5 items-center justify-center rounded border font-mono text-[10px] font-bold ${
+                                d === 6
+                                  ? 'border-rose-400 bg-rose-500/30 text-rose-100 ring-1 ring-rose-400'
+                                  : 'border-slate-700 bg-slate-900 text-slate-400'
+                              }`}
+                            >
+                              {d}
+                            </span>
+                          ))}
+                          <span
+                            className={`ml-1 font-mono text-[11px] font-bold ${
+                              e.hits > 0 ? 'text-rose-300' : 'text-slate-400'
+                            }`}
+                          >
+                            → {e.hits} acerto{e.hits === 1 ? '' : 's'}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Protagonist HP / Broken Footer */}
+              <div
+                className={`flex flex-wrap items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 font-mono text-[11px] ${
+                  yzeCombat.playerBroken || yzeCombat.heavyBlowTriggered
+                    ? 'border border-rose-400/60 bg-rose-500/20 text-rose-100 font-bold'
+                    : 'bg-slate-900/70 text-slate-200'
+                }`}
+              >
+                {yzeCombat.playerBroken ? (
+                  <span>
+                    💀 HP ZERADO ({yzeCombat.playerHpAfter}/{yzeCombat.playerMaxHp}) — PROTAGONISTA INCAPACITADO / MORRENDO!
+                  </span>
+                ) : yzeCombat.heavyBlowTriggered ? (
+                  <span>
+                    ⚠️ GOLPE PODEROSO! HP zerou → {yzeCombat.constitutionKey ?? 'Constituição'} {yzeCombat.constitutionBefore}→{yzeCombat.constitutionAfter}, +{yzeCombat.stressAdded} Stress · Barra resetada ({yzeCombat.playerHpAfter}/{yzeCombat.playerMaxHp})
+                  </span>
+                ) : (
+                  <>
+                    <span>
+                      ❤️ HP Combate: {yzeCombat.playerHpBefore} → <strong>{yzeCombat.playerHpAfter}/{yzeCombat.playerMaxHp}</strong>
+                    </span>
+                    <span className={yzeCombat.netEnemyHitsTaken > 0 ? 'text-rose-300' : 'text-emerald-300'}>
+                      {yzeCombat.netEnemyHitsTaken > 0 ? `-${yzeCombat.netEnemyHitsTaken} dano líquido` : 'Sem dano recebido'}
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+          );
+        }
+
         return (
           <div
             key={entry.id}
@@ -1002,18 +1201,23 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
   }
 
   async function handleUndoLastTurn(mode: 'turn' | 'narrator_only' = 'turn') {
-    if (busy) return;
+    if (busy || !activeInfo) return;
+    if (activeInfo.episode.stagedRoll) {
+      setError('Confirme ou descarte a rolagem pendente no Dice Roller antes de apagar o último turno.');
+      return;
+    }
     setError(null);
     setStatusBanner(null);
     setBusy(true);
     try {
-      const res = await api.undoLastTurn(snapshot.meta.id, mode);
+      const res = await api.undoLastTurn(snapshot.meta.id, expected(), mode);
       setTranscript(res.transcript);
       setPendingRollRequest(res.episode.pendingRollRequest);
       if (res.removedPlayerMessage && !input.trim()) {
         setInput(res.removedPlayerMessage);
       }
       onTurn({ timeline: res.timeline, entries: [], episode: res.episode });
+      await onRefresh();
       setStatusBanner(
         res.removedPlayerMessage
           ? 'Último turno apagado — seu texto foi devolvido à caixa de mensagem para editar.'
@@ -1027,7 +1231,12 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
   }
 
   async function handleRegenerateLastReply(instruction?: string) {
-    if (busy) return;
+    if (busy || !activeInfo) return;
+    if (activeInfo.episode.stagedRoll) {
+      setError('Confirme ou descarte a rolagem pendente no Dice Roller antes de refazer a resposta.');
+      return;
+    }
+    const version = expected();
     const cleanInstruction = instruction?.trim() || undefined;
     setError(null);
     setStatusBanner(null);
@@ -1046,6 +1255,7 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
       let acc = '';
       const res = await api.regenerateLastReplyStream(
         snapshot.meta.id,
+        version,
         (tok) => {
           acc += tok;
           setStreamingText(stripControlTags(acc));
@@ -1056,6 +1266,7 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
       setTranscript(res.transcript);
       setPendingRollRequest(res.episode.pendingRollRequest);
       onTurn({ timeline: res.timeline, entries: [], episode: res.episode });
+      await onRefresh();
     } catch (err) {
       setStreamingText('');
       setError(err instanceof Error ? err.message : 'Erro ao refazer resposta do Narrator');
@@ -1134,8 +1345,11 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
       );
       setStreamingText('');
       applyTurn(res.update);
-      if (rollResult.system === 'hero_world_yze' && rollResult.successes > 0) {
-        setLastRollSuccesses(rollResult.successes);
+      if (
+        res.rollEntry.rollResult?.system === 'hero_world_yze' &&
+        res.rollEntry.rollResult.combatResolution
+      ) {
+        await onRefresh();
       }
     } catch (err) {
       setStreamingText('');
@@ -1424,14 +1638,55 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
               )}
 
               {dueTodayScheduledEvents.length > 0 && (
-                <span
-                  className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/20 px-2 py-0.5 font-semibold text-rose-200"
-                  title={dueTodayScheduledEvents.map((e) => `${e.title}${e.targetTime ? ` (${e.targetTime})` : ''}`).join(' | ')}
-                >
-                  <Pin className="h-3 w-3 text-rose-300" />
-                  Hoje: {dueTodayScheduledEvents[0].title}
-                  {dueTodayScheduledEvents.length > 1 ? ` (+${dueTodayScheduledEvents.length - 1})` : ''}
-                </span>
+                <div className="inline-flex flex-wrap items-center gap-1.5">
+                  {dueTodayScheduledEvents.map((ev) => (
+                    <span
+                      key={ev.id}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/20 px-2 py-0.5 font-semibold text-rose-200"
+                      title={`${ev.title}${ev.targetTime ? ` (${ev.targetTime})` : ''}${ev.locationName ? ` · ${ev.locationName}` : ''}`}
+                    >
+                      <Pin className="h-3 w-3 shrink-0 text-rose-300" />
+                      <span className="max-w-[220px] truncate">
+                        {ev.targetDay && ev.targetDay < snapshot.timeline.currentDay ? `Atrasado (Dia ${ev.targetDay}): ` : 'Hoje: '}
+                        {ev.title}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        title="Marcar evento como concluído"
+                        onClick={() => {
+                          void api
+                            .updateScheduledEvent(snapshot.meta.id, ev.id, { status: 'completed' })
+                            .then(() => {
+                              setStatusBanner(`Evento marcado como concluído: ${ev.title}`);
+                              return onRefresh();
+                            })
+                            .catch((err) => setError(err instanceof Error ? err.message : 'Erro ao concluir evento'));
+                        }}
+                        className="rounded px-1 text-[10px] text-emerald-300 hover:bg-emerald-500/25"
+                      >
+                        ✓
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        title="Dispensar / cancelar este evento agendado"
+                        onClick={() => {
+                          void api
+                            .updateScheduledEvent(snapshot.meta.id, ev.id, { status: 'cancelled' })
+                            .then(() => {
+                              setStatusBanner(`Evento dispensado: ${ev.title}`);
+                              return onRefresh();
+                            })
+                            .catch((err) => setError(err instanceof Error ? err.message : 'Erro ao dispensar evento'));
+                        }}
+                        className="rounded px-1 text-[10px] text-rose-200/80 hover:bg-rose-500/35 hover:text-white"
+                      >
+                        ✕
+                      </button>
+                    </span>
+                  ))}
+                </div>
               )}
 
               {(() => {
@@ -1580,6 +1835,24 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
             <div className="flex items-center gap-2">
               <button
                 type="button"
+                onClick={() => setEmergencyDrawerOpen((v) => !v)}
+                title="3º nível de memória (temporário deste episódio) — lido em todo turno e apagado ao encerrar o episódio"
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold transition ${
+                  emergencyDrawerOpen || Boolean(activeInfo.episode.emergencyNotes?.trim())
+                    ? 'border-amber-400/70 bg-amber-500/20 text-amber-100 shadow-sm shadow-amber-950/40'
+                    : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-amber-500/40 hover:text-amber-200'
+                }`}
+              >
+                <Zap className="h-3 w-3 text-amber-400" />
+                Emergência
+                {activeInfo.episode.emergencyNotes?.trim() ? (
+                  <span className="rounded bg-amber-400/25 px-1 text-[9px] uppercase text-amber-200">
+                    Ativa
+                  </span>
+                ) : null}
+              </button>
+              <button
+                type="button"
                 onClick={() => setCombatDrawerOpen((v) => !v)}
                 className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold transition ${
                   combatDrawerOpen || (activeInfo.episode.combatTrackers?.length ?? 0) > 0
@@ -1595,318 +1868,86 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
             </div>
           </div>
 
-          {/* Combat Success Counter Drawer (Threat Tier 1-10 + Constitution -> Required Successes) */}
-          {(combatDrawerOpen ||
-            activeInfo.episode.sceneMode === 'combat' ||
-            (activeInfo.episode.combatTrackers?.length ?? 0) > 0) && (() => {
-            const trackers: CombatTargetTracker[] = activeInfo.episode.combatTrackers ?? [];
-            const persistTrackers = async (next: CombatTargetTracker[]) => {
-              setCombatBusy(true);
-              try {
-                await api.saveCombatTrackers(snapshot.meta.id, next);
-                await onRefresh();
-              } catch (err) {
-                setError(err instanceof Error ? err.message : 'Erro ao atualizar contador de combate');
-              } finally {
-                setCombatBusy(false);
-              }
-            };
-            const updateDelta = (id: string, delta: number) => {
-              const next = trackers.map((t) => {
-                if (t.id !== id) return t;
-                const currentSuccesses = Math.max(0, t.currentSuccesses + delta);
-                const status: CombatTargetTracker['status'] =
-                  currentSuccesses >= t.requiredSuccesses
-                    ? 'defeated'
-                    : currentSuccesses >= Math.ceil(t.requiredSuccesses / 2)
-                      ? 'staggered'
-                      : 'active';
-                return { ...t, currentSuccesses, status };
-              });
-              void persistTrackers(next);
-            };
-            const handleAddTarget = () => {
-              let name = combatCustomName.trim();
-              let threatLevel = combatCustomTier;
-              let constitution: number | undefined = combatCustomCon;
-              let characterId: string | undefined;
-
-              if (combatPresetPick.startsWith('npc:')) {
-                const char = snapshot.characters.find((c) => c.id === combatPresetPick.slice(4));
-                if (char) {
-                  characterId = char.id;
-                  name = name || char.name;
-                  threatLevel = resolveThreatLevel(char) ?? combatCustomTier;
-                  const conEntry = char.stats
-                    ? Object.entries(char.stats).find(([k]) => k.toLowerCase().includes('const') || k.toLowerCase().includes('vigor'))
-                    : undefined;
-                  constitution = conEntry ? conEntry[1] : threatLevel;
-                }
-              } else if (combatPresetPick.startsWith('mook:')) {
-                const mook = (snapshot.worldState.bestiary ?? []).find((b) => b.id === combatPresetPick.slice(5));
-                if (mook) {
-                  name = name || mook.name;
-                  threatLevel = resolveThreatLevel(mook) ?? combatCustomTier;
-                  constitution = mook.constitution ?? threatLevel;
-                }
-              }
-
-              if (!name) return;
-              const requiredSuccesses = computeRequiredSuccesses(threatLevel, constitution);
-              const newTarget: CombatTargetTracker = {
-                id: `cmb_${Date.now().toString(36)}`,
-                characterId,
-                name,
-                threatLevel,
-                constitution,
-                currentSuccesses: 0,
-                requiredSuccesses,
-                status: 'active',
-                notes: '',
-              };
-              setCombatCustomName('');
-              setCombatPresetPick('');
-              void persistTrackers([...trackers, newTarget]);
-            };
-
+          {/* 3rd-Level Emergency Notes Drawer (Episode-scoped temporary cache, auto-cleared on episode end) */}
+          {emergencyDrawerOpen && (() => {
+            const savedText = (activeInfo.episode.emergencyNotes ?? '').trim();
+            const isDirty = emergencyDraft.trim() !== savedText;
             return (
-              <div className="rounded-xl border border-rose-500/35 bg-[#120d16] p-3 space-y-2.5 shadow-lg">
+              <div className="rounded-xl border border-amber-500/40 bg-[#15120c] p-3 space-y-2 shadow-lg">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="flex items-center gap-2">
-                    <Flame className="h-3.5 w-3.5 text-rose-400" />
-                    <span className="font-bold text-rose-200">
-                      Placar de Combate — Sucessos para Derrubar (Threat Tier 1–10 + CON)
+                    <Zap className="h-3.5 w-3.5 text-amber-400" />
+                    <span className="font-bold text-amber-200">
+                      Notas de Emergência do Episódio (3º Nível · Temporário)
                     </span>
+                    {savedText && !isDirty && (
+                      <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                        Ativo no Narrator
+                      </span>
+                    )}
+                    {isDirty && (
+                      <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                        Alterações não salvas
+                      </span>
+                    )}
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => setEmergencyDrawerOpen(false)}
+                    className="text-[10px] text-slate-400 hover:text-slate-200"
+                  >
+                    Ocultar
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  Fatos críticos, segredos de cena ou limites de quem sabe o quê. O Narrator lê isso em{' '}
+                  <strong className="text-amber-200">todo turno com prioridade máxima</strong> (sem invalidar o cache base) e tudo é{' '}
+                  <strong className="text-slate-200">apagado automaticamente</strong> ao encerrar este episódio.
+                </p>
+                <textarea
+                  rows={3}
+                  maxLength={6000}
+                  value={emergencyDraft}
+                  disabled={emergencySaving}
+                  onChange={(e) => setEmergencyDraft(e.target.value)}
+                  placeholder="Ex: Treinei de manhã e atingi 550 BPM; ninguém sabe disso a não ser o Bobby e o Xavier (que espionou). Nenhum outro NPC pode mencionar ou saber disso."
+                  className="w-full min-h-[72px] max-h-[35vh] resize-y overflow-y-auto rounded-lg border border-amber-500/30 bg-[#0b0f18] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-amber-400 focus:outline-none disabled:opacity-50"
+                />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[10px] text-slate-500">
+                    {emergencyDraft.length}/6000 caracteres · Apagado automaticamente no próximo episódio
+                  </span>
                   <div className="flex items-center gap-2">
-                    {trackers.length > 0 && (
+                    {(savedText || emergencyDraft.trim()) && (
                       <button
                         type="button"
-                        disabled={combatBusy}
-                        onClick={() => void persistTrackers([])}
-                        className="text-[10px] text-slate-400 hover:text-rose-300"
+                        disabled={emergencySaving}
+                        onClick={() => void handleSaveEmergencyNotes('')}
+                        className="rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] text-slate-300 hover:border-rose-500/50 hover:text-rose-200 disabled:opacity-40"
                       >
-                        Limpar todos
+                        Limpar
                       </button>
                     )}
                     <button
                       type="button"
-                      onClick={() => setCombatDrawerOpen(false)}
-                      className="text-[10px] text-slate-400 hover:text-slate-200"
+                      disabled={emergencySaving || !isDirty}
+                      onClick={() => void handleSaveEmergencyNotes(emergencyDraft)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1 text-[11px] font-bold text-slate-950 hover:bg-amber-400 disabled:opacity-40"
                     >
-                      Ocultar
+                      {emergencySaving ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Save className="h-3 w-3" />
+                      )}
+                      Salvar no 3º Nível
                     </button>
                   </div>
                 </div>
-
-                {/* Add target controls */}
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                  <select
-                    value={combatPresetPick}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setCombatPresetPick(val);
-                      if (val.startsWith('npc:')) {
-                        const char = snapshot.characters.find((c) => c.id === val.slice(4));
-                        if (char) {
-                          const tl = resolveThreatLevel(char) ?? 3;
-                          const con = char.stats
-                            ? Object.entries(char.stats).find(([k]) => k.toLowerCase().includes('const') || k.toLowerCase().includes('vigor'))?.[1]
-                            : undefined;
-                          setCombatCustomName(char.name);
-                          setCombatCustomTier(tl);
-                          setCombatCustomCon(con ?? tl);
-                        }
-                      } else if (val.startsWith('mook:')) {
-                        const mook = (snapshot.worldState.bestiary ?? []).find((b) => b.id === val.slice(5));
-                        if (mook) {
-                          const tl = resolveThreatLevel(mook) ?? 2;
-                          setCombatCustomName(mook.name);
-                          setCombatCustomTier(tl);
-                          setCombatCustomCon(mook.constitution ?? tl);
-                        }
-                      }
-                    }}
-                    className="rounded-lg border border-slate-700 bg-[#0b0f18] px-2 py-1 text-[11px] text-slate-200 max-w-[190px]"
-                  >
-                    <option value="">Escolher NPC / Bestiário...</option>
-                    {snapshot.characters.map((c) => (
-                      <option key={c.id} value={`npc:${c.id}`}>
-                        NPC: {c.name} (T{resolveThreatLevel(c) ?? 2})
-                      </option>
-                    ))}
-                    {(snapshot.worldState.bestiary ?? []).map((b) => (
-                      <option key={b.id} value={`mook:${b.id}`}>
-                        Bestiário: {b.name} (T{resolveThreatLevel(b) ?? 2})
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    value={combatCustomName}
-                    onChange={(e) => setCombatCustomName(e.target.value)}
-                    placeholder="Nome do alvo (ex: Juggernaut)"
-                    className="min-w-[140px] flex-1 rounded-lg border border-slate-700 bg-[#0b0f18] px-2 py-1 text-[11px] text-slate-100"
-                  />
-                  <label className="flex items-center gap-1 text-[10px] text-slate-300">
-                    Tier
-                    <input
-                      type="number"
-                      min={1}
-                      max={10}
-                      value={combatCustomTier}
-                      onChange={(e) => setCombatCustomTier(Math.max(1, Math.min(10, Number(e.target.value) || 1)))}
-                      className="w-11 rounded border border-slate-700 bg-[#0b0f18] px-1 py-0.5 text-center font-mono text-rose-300"
-                    />
-                  </label>
-                  <label className="flex items-center gap-1 text-[10px] text-slate-300">
-                    CON
-                    <input
-                      type="number"
-                      min={1}
-                      max={10}
-                      value={combatCustomCon}
-                      onChange={(e) => setCombatCustomCon(Math.max(1, Math.min(10, Number(e.target.value) || 1)))}
-                      className="w-11 rounded border border-slate-700 bg-[#0b0f18] px-1 py-0.5 text-center font-mono text-amber-300"
-                    />
-                  </label>
-                  <span className="font-mono text-[10px] text-slate-400">
-                    = {computeRequiredSuccesses(combatCustomTier, combatCustomCon)} suc.
-                  </span>
-                  <button
-                    type="button"
-                    disabled={combatBusy || !combatCustomName.trim()}
-                    onClick={handleAddTarget}
-                    className="rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500 disabled:opacity-40"
-                  >
-                    + Alvo
-                  </button>
-                </div>
-
-                {/* Active Targets List */}
-                {trackers.length > 0 && (
-                  <div className="grid gap-2 md:grid-cols-2">
-                    {trackers.map((t) => {
-                      const pct = Math.min(100, Math.round((t.currentSuccesses / t.requiredSuccesses) * 100));
-                      const defeated = t.status === 'defeated' || t.currentSuccesses >= t.requiredSuccesses;
-                      const staggered = !defeated && (t.status === 'staggered' || pct >= 50);
-                      return (
-                        <div
-                          key={t.id}
-                          className={`rounded-lg border p-2.5 space-y-1.5 text-xs ${
-                            defeated
-                              ? 'border-emerald-500/40 bg-emerald-500/10'
-                              : staggered
-                                ? 'border-amber-500/40 bg-amber-500/10'
-                                : 'border-slate-800 bg-[#0b0f18]'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-bold text-slate-100">{t.name}</span>
-                              <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-rose-300">
-                                T{t.threatLevel}
-                                {t.constitution ? ` · CON ${t.constitution}` : ''}
-                              </span>
-                              <span
-                                className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
-                                  defeated
-                                    ? 'bg-emerald-500/20 text-emerald-300'
-                                    : staggered
-                                      ? 'bg-amber-500/20 text-amber-200'
-                                      : 'bg-rose-500/20 text-rose-200'
-                                }`}
-                              >
-                                {defeated ? 'Derrotado' : staggered ? 'Abalado' : 'De pé'}
-                              </span>
-                            </div>
-                            <button
-                              type="button"
-                              disabled={combatBusy}
-                              onClick={() => void persistTrackers(trackers.filter((x) => x.id !== t.id))}
-                              className="text-slate-500 hover:text-rose-300"
-                              title="Remover alvo"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-
-                          <div className="space-y-1">
-                            <div className="flex items-center justify-between font-mono text-[11px]">
-                              <span className="text-slate-300">
-                                Sucessos acumulados:{' '}
-                                <strong className={defeated ? 'text-emerald-300' : 'text-amber-300'}>
-                                  {t.currentSuccesses} / {t.requiredSuccesses}
-                                </strong>
-                              </span>
-                              <span className="text-slate-400">{pct}%</span>
-                            </div>
-                            <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
-                              <div
-                                className={`h-full rounded-full transition-all ${
-                                  defeated ? 'bg-emerald-400' : staggered ? 'bg-amber-400' : 'bg-rose-500'
-                                }`}
-                                style={{ width: `${pct}%` }}
-                              />
-                            </div>
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-1 pt-0.5">
-                            <button
-                              type="button"
-                              disabled={combatBusy || t.currentSuccesses <= 0}
-                              onClick={() => updateDelta(t.id, -1)}
-                              className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300 hover:bg-slate-700 disabled:opacity-35"
-                            >
-                              -1
-                            </button>
-                            {[1, 2, 3].map((d) => (
-                              <button
-                                key={d}
-                                type="button"
-                                disabled={combatBusy}
-                                onClick={() => updateDelta(t.id, d)}
-                                className="rounded bg-rose-600/80 px-2 py-0.5 font-mono text-[11px] font-semibold text-white hover:bg-rose-500 disabled:opacity-40"
-                              >
-                                +{d}
-                              </button>
-                            ))}
-                            {lastRollSuccesses > 0 && !defeated && (
-                              <button
-                                type="button"
-                                disabled={combatBusy}
-                                onClick={() => {
-                                  const apply = lastRollSuccesses;
-                                  setLastRollSuccesses(0);
-                                  updateDelta(t.id, apply);
-                                }}
-                                className="ml-auto rounded border border-amber-400/50 bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/30"
-                              >
-                                Aplicar +{lastRollSuccesses} da rolagem
-                              </button>
-                            )}
-                          </div>
-
-                          <input
-                            defaultValue={t.notes}
-                            onBlur={(e) => {
-                              const nextNote = e.target.value.trim();
-                              if (nextNote !== t.notes) {
-                                void persistTrackers(
-                                  trackers.map((x) => (x.id === t.id ? { ...x, notes: nextNote } : x))
-                                );
-                              }
-                            }}
-                            placeholder="Nota tática (ex: Capacete intacto · continua avançando)..."
-                            className="w-full rounded border border-slate-800 bg-[#121726] px-2 py-0.5 text-[10px] text-slate-300 placeholder-slate-500"
-                          />
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
               </div>
             );
           })()}
+
+          {/* Combat Panel moved to right sidebar directly above the Dice Roller */}
 
           {/* Speaker 6-Axis Relations Drawer inside Header */}
           {speakerRelationsOpen && activeSpeakerRelations.length > 0 && (
@@ -2079,25 +2120,43 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
               const lastNonRollReq =
                 transcript.at(-1)?.role === 'roll_request' ? transcript.at(-2) : transcript.at(-1);
               const canRegenerate = lastNonRollReq?.role === 'narrator';
+              const hasStagedRoll = Boolean(activeInfo.episode.stagedRoll);
+              const stagedLockTitle =
+                'Confirme ou descarte a rolagem pendente no Dice Roller antes de desfazer ou refazer o turno';
               return (
                 <div className="space-y-2 pt-1">
                   <div className="flex flex-wrap items-center justify-end gap-2">
+                    {hasStagedRoll && (
+                      <span className="text-[11px] text-amber-300/90">
+                        Confirme ou descarte a rolagem pendente no Dice Roller antes de refazer ou apagar.
+                      </span>
+                    )}
                     {canRegenerate && (
                       <>
                         <button
                           type="button"
+                          disabled={hasStagedRoll}
                           onClick={() => void handleRegenerateLastReply()}
-                          title="Apaga a última resposta do Narrator e gera uma nova para a mesma ação"
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-violet-500/40 bg-violet-500/10 px-3 py-1.5 text-xs font-medium text-violet-200 transition hover:bg-violet-500/20"
+                          title={
+                            hasStagedRoll
+                              ? stagedLockTitle
+                              : 'Apaga a última resposta do Narrator e gera uma nova para a mesma ação'
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-violet-500/40 bg-violet-500/10 px-3 py-1.5 text-xs font-medium text-violet-200 transition hover:bg-violet-500/20 disabled:cursor-not-allowed disabled:opacity-40"
                         >
                           <RotateCcw className="h-3.5 w-3.5" />
                           Refazer Resposta
                         </button>
                         <button
                           type="button"
+                          disabled={hasStagedRoll}
                           onClick={() => setRedoPromptOpen((v) => !v)}
-                          title="Refaz a última resposta explicando ao Narrator o que corrigir (sem salvar no histórico)"
-                          className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                          title={
+                            hasStagedRoll
+                              ? stagedLockTitle
+                              : 'Refaz a última resposta explicando ao Narrator o que corrigir (sem salvar no histórico)'
+                          }
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
                             redoPromptOpen
                               ? 'border-amber-400/60 bg-amber-500/20 text-amber-100'
                               : 'border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20'
@@ -2110,9 +2169,14 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
                     )}
                     <button
                       type="button"
+                      disabled={hasStagedRoll}
                       onClick={() => void handleUndoLastTurn('turn')}
-                      title="Apaga sua última mensagem e a resposta da IA (devolvendo seu texto para a caixa de digitação)"
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-200 transition hover:bg-rose-500/20"
+                      title={
+                        hasStagedRoll
+                          ? stagedLockTitle
+                          : 'Apaga sua última mensagem e a resposta da IA (devolvendo seu texto para a caixa de digitação)'
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-200 transition hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                       Apagar Último Turno
@@ -2291,8 +2355,8 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
                   void handleSendTurn(e);
                 }
               }}
-              placeholder={`O que ${snapshot.player.name} faz agora? (Enter para enviar, Shift+Enter para quebrar linha)`}
-              className="flex-1 resize-none rounded-xl border border-slate-700/80 bg-[#141926] px-4 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none disabled:opacity-50"
+              placeholder={`O que ${snapshot.player.name} faz agora? (Enter para enviar, Shift+Enter para quebrar linha · arraste o canto para redimensionar)`}
+              className="flex-1 min-h-[62px] max-h-[45vh] resize-y overflow-y-auto rounded-xl border border-slate-700/80 bg-[#141926] px-4 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none disabled:opacity-50"
             />
             <button
               type="submit"
@@ -2306,18 +2370,61 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
         </form>
       </div>
 
-      {/* Integrated Dice Roller Side Dock */}
-      <DiceRollerPanel
-        key={[snapshot.meta.id, activeInfo.season.id, activeInfo.arc.id, activeInfo.episode.id].join('/')}
-        savedRoll={activeInfo.episode.stagedRoll}
-        campaignId={snapshot.meta.id}
-        player={snapshot.player}
-        ruleSystem={snapshot.ruleSystem}
-        pendingRequest={pendingRollRequest}
-        disabled={busy}
-        onCommitRoll={handleCommitRoll}
-        onPlayerUpdated={onRefresh}
-      />
+      {/* Integrated Right Dock: Combat & Target Highlight ABOVE Dice Roller */}
+      {(() => {
+        const trackers = activeInfo.episode.combatTrackers ?? [];
+        const aliveTrackers = trackers.filter((t) => t.status !== 'defeated' && t.status !== 'retreated');
+        const effectiveTargetId =
+          selectedCombatTargetId && aliveTrackers.some((t) => t.id === selectedCombatTargetId)
+            ? selectedCombatTargetId
+            : (aliveTrackers[0]?.id ?? null);
+        const yzeHpSpec =
+          snapshot.player.system === 'hero_world_yze' ? computeYzeCombatMaxHp(snapshot.player) : null;
+        const maxCombatHp = yzeHpSpec?.maxHp ?? 12;
+        const curCombatHp =
+          activeInfo.episode.playerCombatHp !== undefined
+            ? Math.min(maxCombatHp, Math.max(0, activeInfo.episode.playerCombatHp))
+            : maxCombatHp;
+
+        return (
+          <aside className="flex h-full flex-col border-l border-slate-800/80 bg-[#0f131d] w-full lg:w-[390px] shrink-0 overflow-hidden">
+            <CombatSidebarPanel
+              campaignId={snapshot.meta.id}
+              player={snapshot.player}
+              sceneMode={activeInfo.episode.sceneMode ?? 'normal'}
+              trackers={trackers}
+              playerCombatHp={activeInfo.episode.playerCombatHp}
+              combatAdvantageDice={activeInfo.episode.combatAdvantageDice ?? 0}
+              characters={snapshot.characters}
+              bestiary={snapshot.worldState.bestiary ?? []}
+              selectedTargetId={effectiveTargetId}
+              onSelectTarget={setSelectedCombatTargetId}
+              open={combatDrawerOpen}
+              onToggleOpen={() => setCombatDrawerOpen((v) => !v)}
+              disabled={busy}
+              onRefresh={onRefresh}
+              onError={setError}
+            />
+            <DiceRollerPanel
+              key={[snapshot.meta.id, activeInfo.season.id, activeInfo.arc.id, activeInfo.episode.id].join('/')}
+              savedRoll={activeInfo.episode.stagedRoll}
+              campaignId={snapshot.meta.id}
+              player={snapshot.player}
+              ruleSystem={snapshot.ruleSystem}
+              pendingRequest={pendingRollRequest}
+              combatTrackers={trackers}
+              selectedTargetId={effectiveTargetId}
+              combatAdvantageDice={activeInfo.episode.combatAdvantageDice ?? 0}
+              playerCombatHp={curCombatHp}
+              playerMaxCombatHp={maxCombatHp}
+              sceneMode={activeInfo.episode.sceneMode ?? 'normal'}
+              disabled={busy}
+              onCommitRoll={handleCommitRoll}
+              onPlayerUpdated={onRefresh}
+            />
+          </aside>
+        );
+      })()}
 
       {/* Context Pack Inspector Modal */}
       {contextPack && (
@@ -2344,6 +2451,17 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
                 Fechar
               </button>
             </div>
+            {activeInfo.episode.emergencyNotes?.trim() && (
+              <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 space-y-1">
+                <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-amber-300">
+                  <Zap className="h-3.5 w-3.5" />
+                  3º Nível — Notas de Emergência Ativas (Injetadas em todo turno deste episódio)
+                </div>
+                <p className="whitespace-pre-wrap text-xs text-amber-100">
+                  {activeInfo.episode.emergencyNotes}
+                </p>
+              </div>
+            )}
             <pre className="flex-1 overflow-y-auto whitespace-pre-wrap rounded-xl border border-slate-800 bg-[#0a0d15] p-4 font-mono text-xs text-slate-300">
               {contextPack.contextText}
             </pre>

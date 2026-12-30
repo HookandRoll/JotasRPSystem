@@ -20,6 +20,9 @@ function slugifyLookupId(raw: string): string {
     .slice(0, 48);
 }
 
+const TITLE_PREFIX_RE =
+  /^(?:inspetora?|detetive|agente|dra?|doutora?|prof(?:essora?)?|capitao|capita|comandante|coronel|sargento|tenente|delegad[oa]|sra?|senhora?|mrs?|ms|miss|lord|lady|mestre)\s+/;
+
 function extractNameAliases(rawName: string): string[] {
   const aliases = new Set<string>();
   const full = normalizeNameKey(rawName);
@@ -27,7 +30,13 @@ function extractNameAliases(rawName: string): string[] {
 
   // Outer name without parentheticals: e.g. "Emma Frost (Rainha Branca)" -> "emma frost"
   const outer = normalizeNameKey(rawName.replace(/\([^)]*\)/g, ' '));
-  if (outer) aliases.add(outer);
+  if (outer) {
+    aliases.add(outer);
+    const withoutTitle = outer.replace(TITLE_PREFIX_RE, '').trim();
+    if (withoutTitle && withoutTitle !== outer && withoutTitle.length >= 5) {
+      aliases.add(withoutTitle);
+    }
+  }
 
   // If outer has quoted nickname like `Henry "Hank" McCoy`, also add `"Hank McCoy"` & `"Henry McCoy"`
   const quoteMatch = rawName.replace(/\([^)]*\)/g, '').match(/^([^"]*?)\s*["“]([^"”]+)["”]\s*(.*)$/);

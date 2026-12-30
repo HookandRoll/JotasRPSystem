@@ -144,6 +144,8 @@ export const CombatTargetTrackerSchema = z.object({
   currentSuccesses: z.number().int().min(0).default(0),
   requiredSuccesses: z.number().int().min(1).max(50).default(2),
   status: z.enum(['active', 'staggered', 'defeated', 'retreated']).default('active'),
+  engaged: z.boolean().optional(),
+  conditions: z.array(z.string()).optional(),
   notes: z.string().default(''),
 });
 export type CombatTargetTracker = z.infer<typeof CombatTargetTrackerSchema>;
@@ -165,6 +167,9 @@ export const EpisodeSchema = z.object({
   featuredLocationId: z.string().default(''),
   sceneMode: SceneModeSchema.default('normal'),
   combatTrackers: z.array(CombatTargetTrackerSchema).optional(),
+  playerCombatHp: z.number().int().min(0).optional(),
+  combatAdvantageDice: z.number().int().min(0).max(6).optional(),
+  emergencyNotes: z.string().default(''),
   status: z.enum(['planned', 'active', 'completed']).default('planned'),
   stagedRoll: RollResultSchema.optional(),
   pendingRollRequest: RollRequestSchema.nullable().default(null),

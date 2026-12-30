@@ -1,13 +1,17 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  Crosshair,
   Dices,
   Flame,
+  Heart,
   RefreshCw,
   Send,
+  Shield,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Star,
+  Swords,
   Users,
   X,
   Zap,
@@ -15,11 +19,14 @@ import {
 import {
   liteDnDModifier,
   YZE_STUNT_OPTIONS,
+  type CombatActionKind,
+  type CombatTargetTracker,
   type LiteDnDRollResult,
   type PlayerSheet,
   type RollRequest,
   type RollResult,
   type RuleSystemDefinition,
+  type SceneMode,
   type YzeRollResult,
 } from '@rps/shared';
 import { api } from '../api';
@@ -30,6 +37,12 @@ interface DiceRollerPanelProps {
   ruleSystem?: RuleSystemDefinition;
   pendingRequest: RollRequest | null;
   savedRoll?: RollResult;
+  combatTrackers?: CombatTargetTracker[];
+  selectedTargetId?: string | null;
+  combatAdvantageDice?: number;
+  playerCombatHp?: number;
+  playerMaxCombatHp?: number;
+  sceneMode?: SceneMode;
   disabled: boolean;
   onCommitRoll: (result: RollResult, resolveWithNarrator: boolean) => Promise<void>;
   onPlayerUpdated: () => Promise<void>;
@@ -41,6 +54,12 @@ export function DiceRollerPanel({
   ruleSystem,
   pendingRequest,
   savedRoll,
+  combatTrackers = [],
+  selectedTargetId = null,
+  combatAdvantageDice = 0,
+  playerCombatHp,
+  playerMaxCombatHp,
+  sceneMode = 'normal',
   disabled,
   onCommitRoll,
   onPlayerUpdated,
@@ -72,6 +91,81 @@ export function DiceRollerPanel({
   const [yzeHeroSpend, setYzeHeroSpend] = useState<number>(0);
   const [selectedStunts, setSelectedStunts] = useState<string[]>([]);
   const [applyTrauma, setApplyTrauma] = useState<boolean>(true);
+  const [combatAction, setCombatAction] = useState<CombatActionKind>('none');
+  const [areaAttack, setAreaAttack] = useState<boolean>(false);
+  const [triggerEnemyCounter, setTriggerEnemyCounter] = useState<boolean>(false);
+  const [useAdvantageDice, setUseAdvantageDice] = useState<boolean>(true);
+
+  const aliveTrackers = useMemo(
+    () => combatTrackers.filter((t) => t.status !== 'defeated' && t.status !== 'retreated'),
+    [combatTrackers]
+  );
+  const engagedTrackers = useMemo(
+    () => aliveTrackers.filter((t) => t.engaged !== false),
+    [aliveTrackers]
+  );
+  const selectedTarget = useMemo(
+    () => aliveTrackers.find((t) => t.id === selectedTargetId) ?? null,
+    [aliveTrackers, selectedTargetId]
+  );
+  const combatModeAvailable =
+    player.system === 'hero_world_yze' && (aliveTrackers.length > 0 || sceneMode !== 'normal');
+
+  useEffect(() => {
+    if (!combatModeAvailable) {
+      setCombatAction('none');
+      setAreaAttack(false);
+      setTriggerEnemyCounter(false);
+    } else if (aliveTrackers.length > 0 && selectedTargetId && combatAction === 'none' && !stagedRoll) {
+      setCombatAction('attack');
+    }
+  }, [combatModeAvailable, aliveTrackers.length, selectedTargetId]);
+
+  useEffect(() => {
+    if (combatAdvantageDice > 0) setUseAdvantageDice(true);
+  }, [combatAdvantageDice]);
+
+  function applyIntentPreset(nextAction: CombatActionKind) {
+    setCombatAction(nextAction);
+    if (nextAction !== 'attack') setAreaAttack(false);
+    if (player.system !== 'hero_world_yze') return;
+
+    const norm = (s: string) =>
+      s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+    const isHealPower = (name: string) => /regenera|cura|heal|recupera/.test(norm(name));
+    const findAttr = (pattern: RegExp) => attrKeys.find((k) => pattern.test(norm(k)));
+    const findSkill = (pattern: RegExp) => Object.keys(player.skills).find((k) => pattern.test(norm(k)));
+
+    if (nextAction === 'heal') {
+      const conKey = findAttr(/constitui|resist|vigor/);
+      if (conKey) setYzeAttr(conKey);
+      const vigorKey = findSkill(/^vigor$|resist/);
+      if (vigorKey) setYzeSkill(vigorKey);
+      const healPower = player.powers.find((p) => isHealPower(p.name));
+      if (healPower) setYzePowerId(healPower.id);
+      setReason('Regeneração em Combate (+2 HP/sucesso)');
+    } else if (nextAction === 'attack') {
+      if (/constitui/.test(norm(yzeAttr))) {
+        const offKey = findAttr(/forca|agilidade|destreza/);
+        if (offKey) setYzeAttr(offKey);
+      }
+      const combatSkill = findSkill(/combate|luta|pontaria/);
+      if (combatSkill) setYzeSkill(combatSkill);
+      const offPower = player.powers.find((p) => !isHealPower(p.name));
+      if (offPower) setYzePowerId(offPower.id);
+      if (!pendingRequest) {
+        setReason(selectedTarget ? `Ataque contra ${selectedTarget.name}` : 'Ataque em Combate');
+      }
+    } else if (nextAction === 'defend') {
+      const agiKey = findAttr(/agilidade|destreza|reflex/);
+      if (agiKey) setYzeAttr(agiKey);
+      const defSkill = findSkill(/atletismo|esquiva|combate/);
+      if (defSkill) setYzeSkill(defSkill);
+      if (!pendingRequest) setReason('Defesa / Esquiva');
+    } else if (!pendingRequest) {
+      setReason('Teste de Ação');
+    }
+  }
 
   useEffect(() => {
     if (attrKeys.length > 0) {
@@ -176,12 +270,24 @@ export function DiceRollerPanel({
           requestId: pendingRequest?.id,
         });
         setStagedRoll(res);
+        await onPlayerUpdated();
       } else {
         const spend = Math.min(yzeHeroSpend, player.heroPoints);
         const stressDice = yzeIncludeStress ? Math.min(10, Math.max(0, player.stress)) : 0;
+        const advDiceToUse = useAdvantageDice && combatAdvantageDice > 0 ? combatAdvantageDice : 0;
+        const effectiveAction: CombatActionKind = combatModeAvailable ? combatAction : 'none';
+        const effectiveTarget = effectiveAction === 'attack' && !areaAttack ? selectedTarget : null;
         const res = await api.rollDice(campaignId, {
           system: 'hero_world_yze',
-          reason: reason.trim() || 'Teste Hero World',
+          reason:
+            reason.trim() ||
+            (effectiveAction === 'attack' && effectiveTarget
+              ? `Ataque contra ${effectiveTarget.name}`
+              : effectiveAction === 'heal'
+                ? 'Regeneração em Combate'
+                : effectiveAction === 'defend'
+                  ? 'Defesa / Esquiva'
+                  : 'Teste Hero World'),
           attribute: yzeAttr,
           skill: yzeSkill || undefined,
           powerName: yzePool.powerName,
@@ -193,13 +299,16 @@ export function DiceRollerPanel({
           modifier: yzeMod,
           heroPointsSpent: spend,
           requestId: pendingRequest?.id,
+          ...(effectiveAction !== 'none' ? { combatAction: effectiveAction } : {}),
+          ...(effectiveTarget ? { targetId: effectiveTarget.id, targetName: effectiveTarget.name } : {}),
+          ...(effectiveAction === 'attack' && areaAttack ? { areaAttack: true } : {}),
+          ...(effectiveAction === 'none' && triggerEnemyCounter ? { triggerEnemyCounterAttack: true } : {}),
+          ...(advDiceToUse > 0 ? { advantageDiceUsed: advDiceToUse } : {}),
         });
         setStagedRoll(res);
         setYzeHeroSpend(0);
         setSelectedStunts([]);
-        if (spend > 0) {
-          await onPlayerUpdated();
-        }
+        await onPlayerUpdated();
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao rolar dados');
@@ -255,9 +364,18 @@ export function DiceRollerPanel({
     }
   }
 
-  function toggleStunt(stunt: string, maxStunts: number) {
+  function toggleStunt(stunt: string, maxStunts: number, forceAdd = false) {
     setSelectedStunts((prev) => {
-      if (prev.includes(stunt)) return prev.filter((s) => s !== stunt);
+      if (forceAdd) {
+        if (prev.length >= maxStunts) return prev;
+        return [...prev, stunt];
+      }
+      const idx = prev.lastIndexOf(stunt);
+      if (idx >= 0) {
+        const next = [...prev];
+        next.splice(idx, 1);
+        return next;
+      }
       if (prev.length >= maxStunts) return prev;
       return [...prev, stunt];
     });
@@ -266,10 +384,20 @@ export function DiceRollerPanel({
   async function discardRoll() {
     if (!stagedRoll) return;
     setCommitting(true);
+    setError(null);
     try {
-      await api.discardRoll(campaignId, stagedRoll.id);
+      const res = await api.discardRoll(campaignId, stagedRoll.id);
       setStagedRoll(null);
       await onPlayerUpdated();
+      if (res.wasOrphaned && res.retainedCosts) {
+        const parts: string[] = [];
+        if (res.retainedCosts.attributeDamage > 0) parts.push(`-${res.retainedCosts.attributeDamage} atributo`);
+        if (res.retainedCosts.stressGain > 0) parts.push(`+${res.retainedCosts.stressGain} Stress`);
+        if (res.retainedCosts.heroPointsSpent > 0) parts.push(`-${res.retainedCosts.heroPointsSpent} Ponto(s) Heroico(s)`);
+        if (parts.length > 0) {
+          setError(`Rolagem órfã descartada. Custos já aplicados mantidos na ficha: ${parts.join(', ')}.`);
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Falha ao descartar.');
     } finally {
@@ -301,20 +429,20 @@ export function DiceRollerPanel({
   }
 
   return (
-    <aside className="flex h-full flex-col border-l border-slate-800/80 bg-[#0f131d] w-full lg:w-[360px] shrink-0">
-      <div className="flex items-center justify-between border-b border-slate-800/80 px-4 py-3">
-        <div className="flex items-center gap-2">
-          <Dices className="h-4 w-4 text-amber-400" />
+    <div className="flex flex-1 min-h-0 flex-col bg-[#0f131d]">
+      <div className="flex items-center justify-between border-b border-slate-800/80 px-4 py-2.5 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <Dices className="h-4 w-4 text-amber-400 shrink-0" />
           <h2 className="text-sm font-semibold tracking-wide text-slate-100 truncate">
             Dice Roller — {ruleSystem?.name ?? (player.system === 'hero_world_yze' ? 'Year Zero' : 'LiteDnD')}
           </h2>
         </div>
-        <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-300">
+        <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-300 shrink-0">
           Iniciativa do Player
         </span>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-4 space-y-4">
+      <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5">
         {/* Pending Narrator Roll Request Banner */}
         {pendingRequest && (
           <div className="rounded-xl border border-amber-500/50 bg-amber-500/10 p-3 space-y-1.5 shadow-lg shadow-amber-950/20">
@@ -331,6 +459,109 @@ export function DiceRollerPanel({
             <p className="text-[11px] text-slate-400 pt-1">
               A decisão é sua: role abaixo, ajuste seus dados ou escreva outra abordagem no chat.
             </p>
+          </div>
+        )}
+
+        {/* YZE Combat Action Selector (Attack / Heal / Defend / Narrative) */}
+        {combatModeAvailable && (
+          <div className="rounded-xl border border-rose-500/30 bg-[#140f1b] p-2.5 space-y-2">
+            <div className="flex items-center justify-between text-[10px]">
+              <span className="font-bold uppercase tracking-wider text-rose-300">
+                Ação no Turno de Combate
+              </span>
+              {engagedTrackers.length > 0 && combatAction !== 'none' && (
+                <span className="font-mono text-orange-300">
+                  {engagedTrackers.length} revidam ao confirmar
+                </span>
+              )}
+            </div>
+            <div className="grid grid-cols-4 gap-1">
+              {(
+                [
+                  { id: 'attack', label: 'Atacar', icon: Swords, activeCls: 'bg-rose-600 text-white border-rose-400' },
+                  { id: 'heal', label: 'Regen.', icon: Heart, activeCls: 'bg-emerald-600 text-white border-emerald-400' },
+                  { id: 'defend', label: 'Defender', icon: Shield, activeCls: 'bg-cyan-600 text-white border-cyan-400' },
+                  { id: 'none', label: 'Narrat.', icon: Sparkles, activeCls: 'bg-slate-600 text-white border-slate-400' },
+                ] as const
+              ).map((opt) => {
+                const Icon = opt.icon;
+                const active = combatAction === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={!!stagedRoll}
+                    onClick={() => applyIntentPreset(opt.id)}
+                    className={`flex flex-col items-center justify-center gap-0.5 rounded-lg border px-1.5 py-1.5 text-[10px] font-semibold transition ${
+                      active
+                        ? opt.activeCls
+                        : 'border-slate-800 bg-[#0c101a] text-slate-300 hover:border-slate-600 disabled:opacity-40'
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {combatAction === 'attack' && (
+              <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg bg-[#0b0f18] px-2.5 py-1.5 text-[11px]">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Crosshair className={`h-3.5 w-3.5 shrink-0 ${areaAttack || selectedTarget ? 'text-rose-400' : 'text-amber-400'}`} />
+                  {areaAttack ? (
+                    <span className="font-semibold text-rose-200 truncate">
+                      Área: todos os engajados ({engagedTrackers.length || aliveTrackers.length})
+                    </span>
+                  ) : selectedTarget ? (
+                    <span className="font-semibold text-rose-200 truncate">
+                      Alvo: {selectedTarget.name} ({selectedTarget.currentSuccesses}/{selectedTarget.requiredSuccesses})
+                    </span>
+                  ) : (
+                    <span className="text-amber-300">
+                      Clique em um inimigo acima para destacar o alvo
+                    </span>
+                  )}
+                </div>
+                {aliveTrackers.length > 1 && (
+                  <label className="flex items-center gap-1 text-[10px] text-slate-300 cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      disabled={!!stagedRoll}
+                      checked={areaAttack}
+                      onChange={(e) => setAreaAttack(e.target.checked)}
+                      className="rounded border-slate-600 bg-slate-900"
+                    />
+                    Área
+                  </label>
+                )}
+              </div>
+            )}
+
+            {combatAction === 'heal' && (
+              <div className="rounded-lg bg-emerald-500/10 border border-emerald-500/25 px-2.5 py-1.5 text-[10px] text-emerald-200">
+                Cada sucesso recupera <strong>+2 HP</strong> (atual: {playerCombatHp ?? playerMaxCombatHp ?? 12}/{playerMaxCombatHp ?? 12}). Inimigos engajados ainda contra-atacam neste turno!
+              </div>
+            )}
+
+            {combatAction === 'defend' && (
+              <div className="rounded-lg bg-cyan-500/10 border border-cyan-500/25 px-2.5 py-1.5 text-[10px] text-cyan-200">
+                Cada sucesso bloqueia <strong>1 acerto</strong> do contra-ataque inimigo neste turno.
+              </div>
+            )}
+
+            {combatAction === 'none' && aliveTrackers.length > 0 && (
+              <label className="flex items-center gap-2 px-1 text-[10px] text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={!!stagedRoll}
+                  checked={triggerEnemyCounter}
+                  onChange={(e) => setTriggerEnemyCounter(e.target.checked)}
+                  className="rounded border-slate-600 bg-slate-900"
+                />
+                Inimigos engajados contra-atacam durante esta ação
+              </label>
+            )}
           </div>
         )}
 
@@ -636,12 +867,32 @@ export function DiceRollerPanel({
               </div>
             </div>
 
+            {combatAdvantageDice > 0 && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-cyan-500/35 bg-cyan-500/10 px-2.5 py-1.5 text-[11px] text-cyan-200">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    disabled={!!stagedRoll}
+                    checked={useAdvantageDice}
+                    onChange={(e) => setUseAdvantageDice(e.target.checked)}
+                    className="rounded border-cyan-500 bg-slate-900"
+                  />
+                  <span className="font-semibold">
+                    Usar Vantagem Tática (+{combatAdvantageDice}d6)
+                  </span>
+                </label>
+              </div>
+            )}
+
             <div className="flex items-center justify-between rounded-lg bg-[#0b0f18] px-3 py-2 text-xs">
               <span className="text-slate-400">Pool Total:</span>
               <div className="flex flex-wrap items-center gap-2 font-mono font-semibold">
-                <span className="text-amber-400">{Math.max(0, yzePool.base + Math.min(0, yzePool.skill + yzeMod + yzeHelpDice))}B</span>
-                <span className="text-cyan-400">{Math.max(0, yzePool.skill + yzeMod + yzeHelpDice)}P</span>
+                <span className="text-amber-400">{Math.max(0, yzePool.base + Math.min(0, yzePool.skill + yzeMod + yzeHelpDice + (useAdvantageDice ? combatAdvantageDice : 0)))}B</span>
+                <span className="text-cyan-400">{Math.max(0, yzePool.skill + yzeMod + yzeHelpDice + (useAdvantageDice ? combatAdvantageDice : 0))}P</span>
                 <span className="text-violet-400">{yzePool.power}E</span>
+                {useAdvantageDice && combatAdvantageDice > 0 && (
+                  <span className="text-cyan-300">(+{combatAdvantageDice}V)</span>
+                )}
                 {yzeIncludeStress && player.stress > 0 && (
                   <span className="text-rose-400">{Math.min(10, player.stress)}S</span>
                 )}
@@ -705,6 +956,72 @@ export function DiceRollerPanel({
               />
             )}
 
+            {/* Pre-commit Combat Resolution Preview — Zero enemy rolls happen until Confirm! */}
+            {stagedRoll.system === 'hero_world_yze' &&
+              ((stagedRoll.combatAction && stagedRoll.combatAction !== 'none') || stagedRoll.triggerEnemyCounterAttack) && (() => {
+                const extraDmg = selectedStunts.filter((s) => /dano|impacto/i.test(s)).length;
+                const controlStunts = selectedStunts.filter((s) => /derrubar|desarmar|agarrar|imobilizar/i.test(s)).length;
+                const action = stagedRoll.combatAction ?? 'none';
+                const targetObj = stagedRoll.targetId
+                  ? aliveTrackers.find((t) => t.id === stagedRoll.targetId)
+                  : aliveTrackers[0];
+                const totalAttackHits = stagedRoll.successes > 0 ? stagedRoll.successes + extraDmg : 0;
+                const willDefeatSingle =
+                  action === 'attack' &&
+                  !stagedRoll.areaAttack &&
+                  targetObj &&
+                  targetObj.currentSuccesses + totalAttackHits >= targetObj.requiredSuccesses;
+                const counterList = engagedTrackers.filter((t) => !(willDefeatSingle && t.id === targetObj?.id));
+                return (
+                  <div className="rounded-lg border border-rose-500/30 bg-rose-500/8 p-2 space-y-1 text-[10px]">
+                    <div className="font-bold uppercase tracking-wider text-rose-300">
+                      Prévia ao Confirmar (Servidor)
+                    </div>
+                    {action === 'attack' && (
+                      <div className="text-slate-200">
+                        ⚔ {stagedRoll.areaAttack ? 'Área' : (stagedRoll.targetName ?? targetObj?.name ?? 'Alvo')}:{' '}
+                        <strong className={totalAttackHits > 0 ? 'text-emerald-300' : 'text-rose-300'}>
+                          +{totalAttackHits} sucesso(s)
+                        </strong>
+                        {extraDmg > 0 && ` (incl. +${extraDmg} stunt)`}
+                        {willDefeatSingle && <span className="ml-1 text-emerald-300 font-bold">→ DERROTA!</span>}
+                      </div>
+                    )}
+                    {action === 'heal' && (
+                      <div className="text-emerald-200">
+                        💚 Regeneração: <strong>+{stagedRoll.successes * 2} HP</strong> (até {playerMaxCombatHp ?? 12})
+                      </div>
+                    )}
+                    {action === 'defend' && (
+                      <div className="text-cyan-200">
+                        🛡 Defesa: bloqueia até <strong>{stagedRoll.successes}</strong> acerto(s) inimigo(s)
+                      </div>
+                    )}
+                    <div className="text-orange-200">
+                      🔥 Contra-ataque:{' '}
+                      {counterList.length > 0
+                        ? counterList
+                            .map((e) => {
+                              const rawPool = e.threatLevel + 2;
+                              const pen =
+                                action === 'attack' &&
+                                stagedRoll.successes > 0 &&
+                                controlStunts > 0 &&
+                                (stagedRoll.areaAttack || e.id === targetObj?.id)
+                                  ? Math.min(rawPool, controlStunts * 2)
+                                  : 0;
+                              return `${e.name} (${Math.max(0, rawPool - pen)}d6${pen > 0 ? ` [-${pen}]` : ''})`;
+                            })
+                            .join(', ')
+                        : 'Nenhum inimigo revidará'}
+                    </div>
+                    <p className="text-[9px] text-slate-400">
+                      Errou a pool ou alvo? Clique no ✕ acima para descartar — nenhum inimigo rolou ainda.
+                    </p>
+                  </div>
+                );
+              })()}
+
             <div className="flex flex-col gap-2 pt-1">
               <button
                 type="button"
@@ -721,13 +1038,16 @@ export function DiceRollerPanel({
                 onClick={() => handleCommit(false)}
                 className="w-full rounded-lg border border-slate-700 bg-slate-800/60 px-3 py-1.5 text-xs text-slate-300 transition hover:bg-slate-800 disabled:opacity-50"
               >
-                Apenas Registrar no Log (Sem Narrar)
+                {stagedRoll.system === 'hero_world_yze' &&
+                ((stagedRoll.combatAction && stagedRoll.combatAction !== 'none') || stagedRoll.triggerEnemyCounterAttack)
+                  ? 'Registrar Stats e Escrever Minha Narração'
+                  : 'Apenas Registrar no Log (Sem Narrar)'}
               </button>
             </div>
           </div>
         )}
       </div>
-    </aside>
+    </div>
   );
 }
 
@@ -799,7 +1119,7 @@ function YzeResultCard({
   result: YzeRollResult;
   heroPointsAvailable: number;
   selectedStunts: string[];
-  onToggleStunt: (stunt: string, maxStunts: number) => void;
+  onToggleStunt: (stunt: string, maxStunts: number, forceAdd?: boolean) => void;
   applyTrauma: boolean;
   onToggleTrauma: (val: boolean) => void;
   onPush: () => void;
@@ -923,27 +1243,47 @@ function YzeResultCard({
             <span className="font-semibold text-emerald-300">
               Escolher Stunts YZE ({selectedStunts.length}/{maxStunts})
             </span>
-            <span className="text-slate-400">Enviados ao Narrator</span>
+            <span className="text-emerald-200/75 text-[10px]">Efeitos mecânicos reais</span>
           </div>
           <div className="flex flex-wrap gap-1">
             {YZE_STUNT_OPTIONS.map((stunt) => {
-              const active = selectedStunts.includes(stunt);
-              const capped = !active && selectedStunts.length >= maxStunts;
+              const count = selectedStunts.filter((s) => s === stunt).length;
+              const active = count > 0;
+              const canAddMore = selectedStunts.length < maxStunts;
+              const stackable =
+                stunt.includes('Dano') ||
+                stunt.includes('Cobertura') ||
+                stunt.includes('Vantagem') ||
+                stunt.includes('-1 Stress');
               return (
-                <button
-                  key={stunt}
-                  type="button"
-                  disabled={disabled || capped}
-                  onClick={() => onToggleStunt(stunt, maxStunts)}
-                  className={`rounded-md border px-2 py-0.5 text-[10px] font-medium transition ${
-                    active
-                      ? 'border-emerald-400 bg-emerald-500/25 text-emerald-100'
-                      : 'border-slate-700 bg-slate-900/70 text-slate-300 hover:border-emerald-500/40 disabled:opacity-35'
-                  }`}
-                >
-                  {active ? '✓ ' : '+ '}
-                  {stunt}
-                </button>
+                <div key={stunt} className="inline-flex items-center">
+                  <button
+                    type="button"
+                    disabled={disabled || (!active && !canAddMore)}
+                    onClick={() => onToggleStunt(stunt, maxStunts, false)}
+                    className={`border px-2 py-0.5 text-[10px] font-medium transition ${
+                      stackable && active && canAddMore ? 'rounded-l-md border-r-0' : 'rounded-md'
+                    } ${
+                      active
+                        ? 'border-emerald-400 bg-emerald-500/25 text-emerald-100'
+                        : 'border-slate-700 bg-slate-900/70 text-slate-300 hover:border-emerald-500/40 disabled:opacity-35'
+                    }`}
+                  >
+                    {active ? (count > 1 ? `✓ ×${count} ` : '✓ ') : '+ '}
+                    {stunt}
+                  </button>
+                  {stackable && active && canAddMore && (
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      onClick={() => onToggleStunt(stunt, maxStunts, true)}
+                      title={`Adicionar mais 1× ${stunt}`}
+                      className="rounded-r-md border border-emerald-400 bg-emerald-600/40 px-1.5 py-0.5 text-[10px] font-bold text-emerald-100 hover:bg-emerald-500/60"
+                    >
+                      +
+                    </button>
+                  )}
+                </div>
               );
             })}
           </div>

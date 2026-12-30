@@ -14,6 +14,7 @@ import {
   AiCastGenerationOutputSchema,
   CHARACTER_MEDIUM_MEMORY_WINDOW,
   CHARACTER_RECENT_MEMORY_LIMIT,
+  computeRelationProfile,
   computeRequiredSuccesses,
   GmdNetworkProposalOutputSchema,
   GmdNextEpisodeOutputSchema,
@@ -34,6 +35,7 @@ import {
   type CharacterTier,
   type CombatTargetTracker,
   type Episode,
+  type EpisodeVersion,
   type GmdNetworkProposalOutput,
   type GmdNextEpisodeOutput,
   type GmdSeasonPlanOutput,
@@ -61,20 +63,30 @@ import {
   buildEpisodeOpeningCommand,
   buildGmdNextEpisodeSystemPrompt,
   buildGmdSeasonSystemPrompt,
+  buildKeeperRollingSummarySystemPrompt,
   buildKeeperSystemPrompt,
   buildKeeperTurnClockSystemPrompt,
   buildNarratorSystemPrompt,
   buildScmSystemPrompt,
 } from './prompts.js';
 import { activateEpisode, matchExistingCharacter } from './seasonLifecycle.js';
+import { assertEpisodeVersion } from './gameCommands.js';
 import { sceneSnapshot, recentSummaries, loadNarrativeChronicle } from '../storage/scene.js';
-import { inside } from '../storage/campaignTransaction.js';
+import { CampaignBusy, inside } from '../storage/campaignTransaction.js';
 import { buildNarratorContextPack, filterPrivate } from './contextBuilder.js';
+import { buildNarrativeRepetitionHint } from './narrativeRepetition.js';
 import { formatRollResultText } from '../rules/diceEngine.js';
+import {
+  countYzeSelectedStunts,
+  formatCombatResolutionForNarrator,
+  isDeterministicCombatRoll,
+  resolveYzeCombatTurn,
+} from '../rules/combatEngine.js';
 import { evaluateEpisodeXpDeterministic, evaluateEpisodeXpWithAgent } from '../rules/xpEngine.js';
 import {
   advanceTimelineClock,
   describeDaylightForClock,
+  extractExplicitActionDuration,
   formatBrDate,
   formatDeltaLabel,
   getScheduledEventDaysUntil,
@@ -83,7 +95,156 @@ import {
   resolveScheduledEventTiming,
   syncTimelineForwardToEpisodeStart,
   syncTimelineFromString,
+  timelineTotalMinutes,
 } from '../rules/timeEngine.js';
+
+interface CombatTargetReversalDiff {
+  targetId: string;
+  targetName: string;
+  before: CombatTargetTracker | null;
+  after: CombatTargetTracker | null;
+}
+
+interface TurnReversalSnapshot {
+  entryId: string;
+  combatTargetDiffs?: CombatTargetReversalDiff[];
+  combatTrackersBefore?: CombatTargetTracker[];
+  combatTrackersAfter?: CombatTargetTracker[];
+  playerCombatHpBefore?: number | null;
+  playerCombatHpAfter?: number | null;
+  combatAdvantageDiceBefore?: number | null;
+  combatAdvantageDiceAfter?: number | null;
+  playerAttributeKey?: string;
+  playerAttributeCurrentBefore?: number;
+  playerAttributeCurrentAfter?: number;
+  playerStressBefore?: number;
+  playerStressAfter?: number;
+  activeLocationIdBefore?: string;
+  activeLocationIdAfter?: string;
+  activeSubLocationIdBefore?: string;
+  activeSubLocationIdAfter?: string;
+  featuredLocationIdBefore?: string;
+  featuredLocationIdAfter?: string;
+}
+
+function computeCombatTargetDiffs(
+  beforeList: CombatTargetTracker[],
+  afterList: CombatTargetTracker[]
+): CombatTargetReversalDiff[] {
+  const beforeById = new Map(beforeList.map((t) => [t.id, t]));
+  const afterById = new Map(afterList.map((t) => [t.id, t]));
+  const allIds = new Set([...beforeById.keys(), ...afterById.keys()]);
+  const diffs: CombatTargetReversalDiff[] = [];
+  for (const targetId of allIds) {
+    const b = beforeById.get(targetId) ?? null;
+    const a = afterById.get(targetId) ?? null;
+    if (JSON.stringify(b) !== JSON.stringify(a)) {
+      diffs.push({
+        targetId,
+        targetName: a?.name ?? b?.name ?? targetId,
+        before: b ? structuredClone(b) : null,
+        after: a ? structuredClone(a) : null,
+      });
+    }
+  }
+  return diffs;
+}
+
+const FIXED_INTERVAL_CLOCK_REASON = 'Resolução de teste';
+
+export const NARRATOR_TRANSCRIPT_WINDOW = 60; // ~30 player+narrator turns
+export const NARRATOR_TRANSCRIPT_STRIDE = 12; // block-strided cutoff: keeps GPU KV-cache 100% warm across 11 of 12 turns!
+export const ROLLING_SUMMARY_MIN_OVERFLOW = 10; // min newly-exited substantive entries before generating/updating rolling summary
+export const ROLLING_SUMMARY_MAX_CHARS = 3000; // strict character ceiling for provisional rolling summary
+
+/**
+ * Computes a block-strided start index for the Narrator's live transcript window.
+ * Instead of sliding 1 entry per turn (which invalidates the ~30k-token GPU KV-cache on every single turn once
+ * the episode passes 60 entries), the window grows from 60 to 71 entries and drops 12 entries at once at 72, 84, 96...
+ * Never splits a `roll_request` / `roll_result` pair at the boundary.
+ */
+export function computeStableTranscriptWindowStart(
+  totalEntries: number,
+  transcript?: Pick<TranscriptEntry, 'role'>[]
+): number {
+  if (totalEntries < NARRATOR_TRANSCRIPT_WINDOW + NARRATOR_TRANSCRIPT_STRIDE) return 0;
+  let start =
+    Math.floor((totalEntries - NARRATOR_TRANSCRIPT_WINDOW) / NARRATOR_TRANSCRIPT_STRIDE) *
+    NARRATOR_TRANSCRIPT_STRIDE;
+  if (transcript && start > 0 && transcript[start]?.role === 'roll_result') {
+    start -= 1;
+  }
+  return start;
+}
+
+export interface EpisodeRollingSummary {
+  coveredEntryIds: string[];
+  lastCoveredEntryId: string;
+  summary: string;
+  updatedAt: string;
+}
+
+function clampRollingSummaryChars(raw: string, maxChars = ROLLING_SUMMARY_MAX_CHARS): string {
+  const clean = raw.trim();
+  if (clean.length <= maxChars) return clean;
+  const slice = clean.slice(0, maxChars - 3);
+  const lastBreak = Math.max(slice.lastIndexOf('\n'), slice.lastIndexOf('. '));
+  return `${(lastBreak > Math.floor(maxChars * 0.65) ? slice.slice(0, lastBreak + 1) : slice).trim()}...`;
+}
+
+function buildEmergencyNotesBlock(episode: Episode): string {
+  const notes = episode.emergencyNotes?.trim();
+  if (!notes) return '';
+  return [
+    `NOTAS DE EMERGÊNCIA DO EPISÓDIO (3º NÍVEL — TEMPORÁRIO DESTE EPISÓDIO · PRIORIDADE MÁXIMA):`,
+    notes,
+    `- OBEDEÇA rigorosamente todos os fatos e limites de conhecimento acima (se a nota restringe quem sabe de algo, NENHUM outro NPC pode saber, comentar ou agir como se soubesse disso!).`,
+  ].join('\n');
+}
+
+function buildDirectRelationRecencyBlock(
+  snapshot: CampaignSnapshot,
+  presentCharacters: CharacterFile[]
+): string {
+  const presentIds = new Set(presentCharacters.map((c) => c.id));
+  if (presentIds.size === 0) return '';
+  const charNameById = new Map(presentCharacters.map((c) => [c.id, c.name]));
+  const direct = snapshot.relations.relations
+    .filter((r) => r.toId === 'player' && presentIds.has(r.fromId))
+    .map((r) => ({ rel: r, profile: computeRelationProfile(r) }))
+    .filter(
+      ({ rel, profile }) =>
+        profile.archetype !== 'Conhecido Neutro' ||
+        Math.abs(rel.affinity ?? 0) >= 3 ||
+        Math.abs(rel.respect ?? 0) >= 4 ||
+        (rel.attachment ?? 0) >= 3 ||
+        rel.tension >= 4
+    )
+    .sort((a, b) => {
+      const score = (x: typeof a) =>
+        Math.abs(x.rel.affinity ?? 0) +
+        Math.abs(x.rel.respect ?? 0) +
+        Math.abs(x.rel.trust ?? 0) +
+        (x.rel.attachment ?? 0) +
+        x.rel.tension;
+      return score(b) - score(a);
+    })
+    .slice(0, 6);
+
+  if (direct.length === 0) return '';
+  const fmt = (n: number) => (n >= 0 ? `+${n}` : `${n}`);
+  return [
+    `Relações diretas com ${snapshot.player.name} nesta cena (OBEDEÇA A TAG — ela supera a frieza/acidez padrão da ficha!):`,
+    ...direct.map(({ rel, profile }) => {
+      const name = charNameById.get(rel.fromId) ?? rel.fromId;
+      const tags = profile.uniqueTags.length > 0 ? ` · ${profile.uniqueTags.join(', ')}` : '';
+      const affStr = profile.affinityCappedByFear
+        ? `Afin ${fmt(profile.expressedAffinity)} (base ${fmt(profile.baseAffinity)}, contida pelo temor)`
+        : `Afin ${fmt(profile.expressedAffinity)}`;
+      return `- ${name}: [${profile.archetype}${tags} | ${rel.label}] (${affStr}, Conf ${fmt(rel.trust)}, Resp ${fmt(rel.respect ?? 0)}, Apeg ${rel.attachment ?? 0}/${profile.attachmentCap}, Tens ${rel.tension}/10) → ${profile.behavioralDirective}`;
+    }),
+  ].join('\n');
+}
 
 export interface ParsedSceneState {
   timeCategory?: TurnTimeCategory;
@@ -100,13 +261,45 @@ export interface ParsedCombatTargetDirective {
   threatLevel?: number;
   constitution?: number;
   addSuccesses?: number;
+  source?: 'player' | 'ally';
+  areaAttack?: boolean;
   status?: CombatTargetTracker['status'];
   notes?: string;
 }
 
 export interface ParsedCombatUpdate {
   clear?: boolean;
+  areaAttack?: boolean;
   targets: ParsedCombatTargetDirective[];
+}
+
+interface PreservedManualCombatNote {
+  targetId: string;
+  targetName: string;
+  notes: string;
+}
+
+function overlayPreservedCombatNotes(
+  trackers: CombatTargetTracker[],
+  preserved?: Map<string, PreservedManualCombatNote>
+): CombatTargetTracker[] {
+  if (!preserved || preserved.size === 0) return trackers;
+  const norm = (s: string) =>
+    s
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+  const byNormName = new Map<string, PreservedManualCombatNote>();
+  for (const item of preserved.values()) {
+    const n = norm(item.targetName);
+    if (n) byNormName.set(n, item);
+  }
+  return trackers.map((t) => {
+    const match = preserved.get(t.id) ?? byNormName.get(norm(t.name));
+    return match ? { ...t, notes: match.notes } : t;
+  });
 }
 
 function tryParseLooseJsonValue(raw: string): unknown | null {
@@ -178,6 +371,7 @@ function parseCombatUpdatePayload(raw: string): ParsedCombatUpdate | null {
   if (!parsed || typeof parsed !== 'object') return null;
 
   let clear = false;
+  let topLevelAreaAttack = false;
   let rawTargets: unknown[] = [];
 
   if (Array.isArray(parsed)) {
@@ -185,6 +379,7 @@ function parseCombatUpdatePayload(raw: string): ParsedCombatUpdate | null {
   } else {
     const obj = parsed as Record<string, unknown>;
     clear = Boolean(obj.clear ?? obj.end ?? obj.ended ?? obj.combatEnded);
+    topLevelAreaAttack = Boolean(obj.areaAttack ?? obj.aoe ?? obj.multiTarget);
     const listCandidate = obj.targets ?? obj.enemies ?? obj.opponents ?? obj.upsert ?? obj.combatTrackers;
     if (Array.isArray(listCandidate)) {
       rawTargets = listCandidate;
@@ -206,22 +401,31 @@ function parseCombatUpdatePayload(raw: string): ParsedCombatUpdate | null {
     const rawCon = coerceOptionalInt(rec.constitution ?? rec.con ?? rec.const);
     const constitution = rawCon !== undefined ? Math.max(1, Math.min(10, rawCon)) : undefined;
     const rawAdd = coerceOptionalInt(rec.addSuccesses ?? rec.delta ?? rec.damage ?? rec.hits ?? rec.successesAdded);
-    const addSuccesses = rawAdd !== undefined && rawAdd > 0 ? Math.min(10, rawAdd) : undefined;
+    const addSuccesses = rawAdd !== undefined && rawAdd > 0 ? Math.min(100, rawAdd) : undefined;
+    const rawSource = String(rec.source ?? rec.attacker ?? rec.origin ?? '').trim().toLowerCase();
+    const source: 'player' | 'ally' | undefined =
+      rawSource === 'ally' || rawSource === 'aliado' || rawSource === 'npc' || rec.allyHit === true || rec.byAlly === true
+        ? 'ally'
+        : rawSource === 'player' || rawSource === 'jogador'
+          ? 'player'
+          : undefined;
+    const areaAttack = Boolean(rec.areaAttack ?? rec.aoe ?? rec.multiTarget ?? topLevelAreaAttack) || undefined;
     const status = coerceCombatStatus(rec.status);
     const notesRaw = String(rec.notes ?? rec.note ?? rec.tacticalNote ?? rec.statusNote ?? '').trim();
     const notes = notesRaw ? notesRaw.slice(0, 240) : undefined;
 
-    targets.push({ id, name, threatLevel, constitution, addSuccesses, status, notes });
+    targets.push({ id, name, threatLevel, constitution, addSuccesses, source, areaAttack, status, notes });
   }
 
   if (!clear && targets.length === 0) return null;
-  return { ...(clear ? { clear: true } : {}), targets };
+  return { ...(clear ? { clear: true } : {}), ...(topLevelAreaAttack ? { areaAttack: true } : {}), targets };
 }
 
 export function applyCombatUpdateToTrackers(
   snapshot: Pick<CampaignSnapshot, 'characters' | 'worldState'>,
   existingTrackers: CombatTargetTracker[],
-  update: ParsedCombatUpdate
+  update: ParsedCombatUpdate,
+  rollValidation?: { confirmedPlayerSuccesses?: number; nonRollCap?: number }
 ): CombatTargetTracker[] {
   if (update.clear && update.targets.length === 0) {
     return [];
@@ -237,6 +441,26 @@ export function applyCombatUpdateToTrackers(
 
   const next: CombatTargetTracker[] = update.clear ? [] : existingTrackers.map((t) => ({ ...t }));
   const bestiary = snapshot.worldState.bestiary ?? [];
+
+  // Step 1: Resolve canonical targets and consolidate duplicate rows in the same <COMBAT_UPDATE>
+  // so listing the same enemy twice NEVER doubles damage!
+  interface ConsolidatedCombatTarget {
+    key: string;
+    existingIdx: number;
+    canonicalName: string;
+    canonicalCharId?: string;
+    threatLevel: number;
+    constitution: number;
+    requiredSuccesses: number;
+    playerAddSuccesses: number;
+    allyAddSuccesses: number;
+    areaAttack: boolean;
+    status?: CombatTargetTracker['status'];
+    notes?: string;
+  }
+
+  const consolidatedOrder: ConsolidatedCombatTarget[] = [];
+  const consolidatedByKey = new Map<string, ConsolidatedCombatTarget>();
 
   for (const dir of update.targets) {
     const dirNorm = norm(dir.name);
@@ -282,44 +506,109 @@ export function applyCombatUpdateToTrackers(
       return tNorm === dirNorm || tNorm === norm(canonicalName) || (dirNorm.length >= 5 && tNorm.includes(dirNorm));
     });
 
-    if (existingIdx >= 0) {
-      const prev = next[existingIdx];
-      const added = dir.addSuccesses ?? 0;
+    const canonicalKey =
+      existingIdx >= 0
+        ? `tracker:${next[existingIdx].id}`
+        : canonicalCharId
+          ? `char:${canonicalCharId}`
+          : matchedMook
+            ? `mook:${matchedMook.id}`
+            : `name:${norm(canonicalName) || dirIdSlug}`;
+
+    const rawAdd = dir.addSuccesses ?? 0;
+    const isExplicitAlly = dir.source === 'ally';
+    const existingConsolidated = consolidatedByKey.get(canonicalKey);
+    if (existingConsolidated) {
+      if (isExplicitAlly) {
+        existingConsolidated.allyAddSuccesses = Math.max(existingConsolidated.allyAddSuccesses, rawAdd);
+      } else {
+        existingConsolidated.playerAddSuccesses = Math.max(existingConsolidated.playerAddSuccesses, rawAdd);
+      }
+      if (dir.areaAttack) existingConsolidated.areaAttack = true;
+      if (dir.status) existingConsolidated.status = dir.status;
+      if (dir.notes) existingConsolidated.notes = dir.notes;
+    } else {
+      const entry: ConsolidatedCombatTarget = {
+        key: canonicalKey,
+        existingIdx,
+        canonicalName,
+        canonicalCharId,
+        threatLevel,
+        constitution,
+        requiredSuccesses,
+        playerAddSuccesses: isExplicitAlly ? 0 : rawAdd,
+        allyAddSuccesses: isExplicitAlly ? rawAdd : 0,
+        areaAttack: Boolean(dir.areaAttack || update.areaAttack),
+        status: dir.status,
+        notes: dir.notes,
+      };
+      consolidatedByKey.set(canonicalKey, entry);
+      consolidatedOrder.push(entry);
+    }
+  }
+
+  // Step 2: Validate TOTAL player-attributed successes against confirmed offensive roll budget!
+  // Explicit ally hits (source: "ally") are capped independently at 1..3; explicit AoE allows rollBudget per target.
+  const hasPlayerRollValidation = rollValidation?.confirmedPlayerSuccesses !== undefined;
+  const rollBudget = hasPlayerRollValidation ? Math.max(0, rollValidation!.confirmedPlayerSuccesses!) : Infinity;
+  let remainingPlayerBudget = rollBudget;
+
+  for (const c of consolidatedOrder) {
+    let appliedPlayer = 0;
+    if (c.playerAddSuccesses > 0) {
+      if (hasPlayerRollValidation) {
+        if (c.areaAttack) {
+          appliedPlayer = Math.min(c.playerAddSuccesses, rollBudget);
+        } else {
+          appliedPlayer = Math.min(c.playerAddSuccesses, remainingPlayerBudget);
+          remainingPlayerBudget -= appliedPlayer;
+        }
+      } else if (rollValidation?.nonRollCap !== undefined) {
+        appliedPlayer = Math.min(c.playerAddSuccesses, rollValidation.nonRollCap);
+      } else {
+        appliedPlayer = c.playerAddSuccesses;
+      }
+    }
+    const appliedAlly = c.allyAddSuccesses > 0 ? Math.min(3, c.allyAddSuccesses) : 0;
+    const added = appliedPlayer + appliedAlly;
+
+    if (c.existingIdx >= 0) {
+      const prev = next[c.existingIdx];
       const currentSuccesses = prev.currentSuccesses + added;
       const computedStatus: CombatTargetTracker['status'] =
-        dir.status === 'retreated'
+        c.status === 'retreated'
           ? 'retreated'
-          : dir.status === 'defeated' || currentSuccesses >= prev.requiredSuccesses
+          : c.status === 'defeated' || currentSuccesses >= prev.requiredSuccesses
             ? 'defeated'
-            : dir.status === 'staggered' || currentSuccesses >= Math.ceil(prev.requiredSuccesses / 2)
+            : c.status === 'staggered' || currentSuccesses >= Math.ceil(prev.requiredSuccesses / 2)
               ? 'staggered'
               : 'active';
-      next[existingIdx] = {
+      next[c.existingIdx] = {
         ...prev,
         currentSuccesses,
         status: computedStatus,
-        notes: dir.notes ?? prev.notes,
+        notes: c.notes ?? prev.notes,
       };
     } else if (next.length < 12) {
-      const currentSuccesses = dir.addSuccesses ?? 0;
+      const currentSuccesses = added;
       const computedStatus: CombatTargetTracker['status'] =
-        dir.status === 'retreated'
+        c.status === 'retreated'
           ? 'retreated'
-          : dir.status === 'defeated' || currentSuccesses >= requiredSuccesses
+          : c.status === 'defeated' || currentSuccesses >= c.requiredSuccesses
             ? 'defeated'
-            : dir.status === 'staggered' || currentSuccesses >= Math.ceil(requiredSuccesses / 2)
+            : c.status === 'staggered' || currentSuccesses >= Math.ceil(c.requiredSuccesses / 2)
               ? 'staggered'
               : 'active';
       next.push({
-        id: `cmb_${slugifyId(canonicalName, 'alvo').slice(0, 24)}_${crypto.randomUUID().slice(0, 4)}`,
-        ...(canonicalCharId ? { characterId: canonicalCharId } : {}),
-        name: canonicalName,
-        threatLevel,
-        constitution,
+        id: `cmb_${slugifyId(c.canonicalName, 'alvo').slice(0, 24)}_${crypto.randomUUID().slice(0, 4)}`,
+        ...(c.canonicalCharId ? { characterId: c.canonicalCharId } : {}),
+        name: c.canonicalName,
+        threatLevel: c.threatLevel,
+        constitution: c.constitution,
         currentSuccesses,
-        requiredSuccesses,
+        requiredSuccesses: c.requiredSuccesses,
         status: computedStatus,
-        notes: dir.notes ?? '',
+        notes: c.notes ?? '',
       });
     }
   }
@@ -411,7 +700,8 @@ export function clampScmRelationUpsertsForEpisode(
 export function evaluateArcAdvancementGate(
   arc: Pick<Arc, 'milestones' | 'linkedSeedIds'>,
   seasonSeeds: Season['plotSeeds'],
-  gmdRequestedAdvance: boolean
+  gmdRequestedAdvance: boolean,
+  isLastArc = false
 ): {
   shouldAdvanceArc: boolean;
   heldBackByGuaranteed: boolean;
@@ -422,9 +712,13 @@ export function evaluateArcAdvancementGate(
   minMilestonesToAdvance: number;
 } {
   const arcGuaranteedSeeds = seasonSeeds.filter(
-    (seed) => seed.priority === 'must_happen' && arc.linkedSeedIds.includes(seed.id)
+    (seed) =>
+      seed.priority === 'must_happen' &&
+      (isLastArc || arc.linkedSeedIds.includes(seed.id))
   );
-  const pendingGuaranteedSeeds = arcGuaranteedSeeds.filter((seed) => seed.status !== 'resolved');
+  const pendingGuaranteedSeeds = arcGuaranteedSeeds.filter(
+    (seed) => seed.status !== 'resolved' && seed.status !== 'discarded'
+  );
   const meetsGuaranteedBlocker = pendingGuaranteedSeeds.length === 0;
 
   const totalArcMilestones = arc.milestones.length;
@@ -552,7 +846,8 @@ export function parseNarratorDirectives(
 function detectSpeakingCharacter(
   snapshot: CampaignSnapshot,
   prose: string,
-  sceneState: ParsedSceneState | null
+  sceneState: ParsedSceneState | null,
+  presentCharacters?: CharacterFile[]
 ): { speakerId: string; speakerName: string; speakerPortraitUrl: string } {
   // 1. Prefer the LAST [[NPC:id]] block spoken in multi-NPC prose so Header tracks the latest speaker!
   const npcTagMatches = Array.from(
@@ -598,9 +893,11 @@ function detectSpeakingCharacter(
     }
   }
 
-  // Fallback: detect character mentioned in prose (preferring characters present in scene)
+  // Fallback: detect character mentioned in prose ONLY among physically present characters
+  // (never let an off-screen mention hijack the active speaker header!)
+  const fallbackPool = presentCharacters ?? snapshot.characters;
   const lowerProse = prose.toLowerCase();
-  for (const c of snapshot.characters) {
+  for (const c of fallbackPool) {
     const firstName = c.name.split(/\s+/)[0]?.toLowerCase() ?? '';
     if (lowerProse.includes(c.name.toLowerCase()) || (firstName.length >= 4 && lowerProse.includes(firstName))) {
       return { speakerId: c.id, speakerName: c.name, speakerPortraitUrl: c.portraitUrl };
@@ -632,6 +929,7 @@ export function checkpointTranscriptDigest(entries: TranscriptEntry[]): string {
 
 export class AgentOrchestrator {
   private readonly inFlightClockSync = new Set<string>();
+  private readonly inFlightRollingSummary = new Set<string>();
 
   constructor(private readonly store: FileMemoryStore) {}
 
@@ -1044,6 +1342,7 @@ export class AgentOrchestrator {
       featuredCharacterIds: npcIds,
       featuredLocationId: startLocId,
       sceneMode: 'normal',
+      emergencyNotes: '',
       status: 'planned',
       pendingRollRequest: null,
       createdAt: now,
@@ -1069,6 +1368,144 @@ export class AgentOrchestrator {
     };
   }
 
+  private async loadValidRollingSummary(
+    campaignId: string,
+    seasonId: string,
+    arcId: string,
+    episodeId: string,
+    windowTranscript: TranscriptEntry[],
+    windowStart: number
+  ): Promise<string> {
+    // Fast path: nothing has exited the live window yet (0 disk reads!)
+    if (windowStart <= 0) return '';
+    const key = [seasonId, arcId, episodeId].join('--');
+    const saved = await this.store.readRecord<EpisodeRollingSummary>(campaignId, 'rolling_summaries', key);
+    if (!saved?.summary?.trim() || !saved.lastCoveredEntryId) return '';
+    // If the covered tail re-entered the live window (e.g. after many Undos), treat as stale
+    if (windowTranscript.some((e) => e.id === saved.lastCoveredEntryId)) return '';
+    return clampRollingSummaryChars(saved.summary, ROLLING_SUMMARY_MAX_CHARS);
+  }
+
+  /**
+   * Generates or incrementally extends a provisional sliding summary (via Keeper) ONLY for substantive
+   * entries that have actually exited the live 60-entry Narrator window:
+   * - Enforces a minimum threshold (ROLLING_SUMMARY_MIN_OVERFLOW = 10 newly exited entries).
+   * - Strictly caps output length at ROLLING_SUMMARY_MAX_CHARS (3000 chars).
+   * - Zero world side effects (never mutates characters, locations, relations, timeline, or checkpoints)
+   *   and NEVER restricts Undo/Redo!
+   */
+  async refreshRollingEpisodeSummary(
+    campaignId: string,
+    seasonId: string,
+    arcId: string,
+    episodeId: string
+  ): Promise<EpisodeRollingSummary | null> {
+    const key = [seasonId, arcId, episodeId].join('--');
+    const [settings, fullTranscript, savedCp, existing] = await Promise.all([
+      this.store.getSettings(),
+      this.store.getTranscript(campaignId, seasonId, arcId, episodeId),
+      this.store.readRecord<{ offset: number }>(campaignId, 'checkpoints', key),
+      this.store.readRecord<EpisodeRollingSummary>(campaignId, 'rolling_summaries', key),
+    ]);
+
+    const windowStart = computeStableTranscriptWindowStart(fullTranscript.length, fullTranscript);
+    if (windowStart <= 0) return null;
+
+    const systemPrefix = fullTranscript[0]?.role === 'system' ? 1 : 0;
+    const baseStart = Math.max(systemPrefix, savedCp?.offset ?? 0);
+    if (windowStart <= baseStart) return null;
+
+    let sliceStart = baseStart;
+    let priorSummary = '';
+    let priorIds: string[] = [];
+    if (existing?.lastCoveredEntryId && existing.summary?.trim()) {
+      const prevEndIdx = fullTranscript.findIndex((e) => e.id === existing.lastCoveredEntryId);
+      if (prevEndIdx >= baseStart && prevEndIdx < windowStart) {
+        sliceStart = prevEndIdx + 1;
+        priorSummary = clampRollingSummaryChars(existing.summary, ROLLING_SUMMARY_MAX_CHARS);
+        priorIds = existing.coveredEntryIds ?? [];
+      }
+    }
+
+    const newlyExited = fullTranscript
+      .slice(sliceStart, windowStart)
+      .filter((t) => t.role === 'player' || t.role === 'narrator' || t.role === 'roll_result');
+
+    if (newlyExited.length < ROLLING_SUMMARY_MIN_OVERFLOW) {
+      return null;
+    }
+
+    const excerpt = newlyExited
+      .map((t) => {
+        const label = t.role === 'player' ? 'JOGADOR' : t.role === 'roll_result' ? 'ROLAGEM' : 'NARRATOR';
+        const clockTag = t.inWorldClock ? ` (${t.inWorldClock})` : '';
+        return `[${label}${clockTag}] ${t.content.slice(0, 650)}`;
+      })
+      .join('\n\n')
+      .slice(0, 14000);
+
+    const userPrompt = [
+      priorSummary
+        ? `RESUMO PROVISÓRIO ANTERIOR DO INÍCIO DESTE EPISÓDIO (integre e atualize mantendo tudo dentro de ${ROLLING_SUMMARY_MAX_CHARS} caracteres):\n${priorSummary}`
+        : `Ainda não há resumo provisório anterior deste episódio.`,
+      `TRECHO NOVO QUE ACABOU DE SAIR DA JANELA RECENTE (${newlyExited.length} entradas):`,
+      excerpt,
+    ].join('\n\n');
+
+    const RollingSchema = z.object({ summary: z.string().min(1) });
+    const buildFallback = () => {
+      const bullets = newlyExited
+        .slice(0, 12)
+        .map((t) => {
+          const who = t.role === 'player' ? 'Jogador' : t.role === 'roll_result' ? 'Teste' : (t.speakerName || 'Narrator');
+          return `- ${who}: ${t.content.replace(/\s+/g, ' ').trim().slice(0, 160)}`;
+        })
+        .join('\n');
+      const combined = priorSummary ? `${priorSummary}\n${bullets}` : bullets;
+      return { summary: clampRollingSummaryChars(combined, ROLLING_SUMMARY_MAX_CHARS) };
+    };
+
+    let summaryText = '';
+    try {
+      const res = await completeStructuredJson(
+        settings.agents.keeper,
+        [
+          { role: 'system', content: buildKeeperRollingSummarySystemPrompt(ROLLING_SUMMARY_MAX_CHARS) },
+          { role: 'user', content: userPrompt },
+        ],
+        RollingSchema,
+        buildFallback
+      );
+      summaryText = clampRollingSummaryChars(res.summary, ROLLING_SUMMARY_MAX_CHARS);
+    } catch {
+      summaryText = buildFallback().summary;
+    }
+
+    const coveredEntryIds = Array.from(new Set([...priorIds, ...newlyExited.map((e) => e.id)]));
+    const lastCoveredEntryId = newlyExited[newlyExited.length - 1].id;
+    const record: EpisodeRollingSummary = {
+      coveredEntryIds,
+      lastCoveredEntryId,
+      summary: summaryText,
+      updatedAt: new Date().toISOString(),
+    };
+
+    return this.store.transact(campaignId, async () => {
+      const meta = await this.store.getCampaignMeta(campaignId);
+      if (meta.activeSeasonId !== seasonId || meta.activeArcId !== arcId || meta.activeEpisodeId !== episodeId) {
+        return null;
+      }
+      const ep = await this.store.getEpisode(campaignId, seasonId, arcId, episodeId);
+      if (ep.status !== 'active') return null;
+      const liveTr = await this.store.getTranscript(campaignId, seasonId, arcId, episodeId);
+      const lastIdx = liveTr.findIndex((e) => e.id === lastCoveredEntryId);
+      const liveWindowStart = computeStableTranscriptWindowStart(liveTr.length, liveTr);
+      if (lastIdx < 0 || lastIdx >= liveWindowStart) return null;
+      await this.store.writeRecord(campaignId, 'rolling_summaries', key, record);
+      return record;
+    });
+  }
+
   // =============================================
   // 2. Context Pack Preview (Inspectable by User)
   // =============================================
@@ -1078,11 +1515,21 @@ export class AgentOrchestrator {
     if (!activeSeasonId || !activeArcId || !activeEpisodeId) {
       throw new Error('Nenhum episódio ativo nesta campanha.');
     }
-    const [transcript, chronicle, activeEpisodeSummary] = await Promise.all([
-      this.store.getTranscript(campaignId, activeSeasonId, activeArcId, activeEpisodeId, 24),
+    const [fullTranscript, chronicle, activeEpisodeSummary] = await Promise.all([
+      this.store.getTranscript(campaignId, activeSeasonId, activeArcId, activeEpisodeId),
       loadNarrativeChronicle(this.store, campaignId, snapshot),
       this.store.getEpisodeSummary(campaignId, activeSeasonId, activeArcId, activeEpisodeId),
     ]);
+    const windowStart = computeStableTranscriptWindowStart(fullTranscript.length, fullTranscript);
+    const transcript = fullTranscript.slice(windowStart);
+    const rollingSummary = await this.loadValidRollingSummary(
+      campaignId,
+      activeSeasonId,
+      activeArcId,
+      activeEpisodeId,
+      transcript,
+      windowStart
+    );
     return buildNarratorContextPack(
       snapshot,
       activeSeasonId,
@@ -1091,7 +1538,8 @@ export class AgentOrchestrator {
       transcript,
       chronicle.recentEpisodesInArc,
       activeEpisodeSummary,
-      chronicle
+      chronicle,
+      rollingSummary
     );
   }
 
@@ -1100,7 +1548,12 @@ export class AgentOrchestrator {
   // =============================================
   async startEpisodeWithNarrator(
     campaignId: string,
-    opts: { centralThemeOverride?: string; customDirective?: string; redoInstruction?: string },
+    opts: {
+      centralThemeOverride?: string;
+      customDirective?: string;
+      redoInstruction?: string;
+      preservedCombatNotes?: Map<string, PreservedManualCombatNote>;
+    },
     onToken: (chunk: string) => void
   ): Promise<{ entry: TranscriptEntry; episode: Episode }> {
     if (!inside(this.store.campaignDir(campaignId))) {
@@ -1130,12 +1583,16 @@ export class AgentOrchestrator {
       refreshedSnapshot.timeline.currentLocationName
     );
     if (syncedOpenTimeline.currentInWorldDate !== refreshedSnapshot.timeline.currentInWorldDate) {
-      await this.store.saveTimeline(campaignId, syncedOpenTimeline);
-      refreshedSnapshot.timeline = syncedOpenTimeline;
+      const bumpedOpenTimeline = {
+        ...syncedOpenTimeline,
+        clockRevision: (syncedOpenTimeline.clockRevision ?? 0) + 1,
+      };
+      await this.store.saveTimeline(campaignId, bumpedOpenTimeline);
+      refreshedSnapshot.timeline = bumpedOpenTimeline;
     }
     refreshedSnapshot.seasons[0].arcs[0].episodes[0] = episode;
     const [transcript, chronicle, activeEpisodeSummary] = await Promise.all([
-      this.store.getTranscript(campaignId, activeSeasonId, activeArcId, activeEpisodeId, 24),
+      this.store.getTranscript(campaignId, activeSeasonId, activeArcId, activeEpisodeId, NARRATOR_TRANSCRIPT_WINDOW),
       loadNarrativeChronicle(this.store, campaignId, refreshedSnapshot),
       this.store.getEpisodeSummary(campaignId, activeSeasonId, activeArcId, activeEpisodeId),
     ]);
@@ -1168,14 +1625,21 @@ export class AgentOrchestrator {
       : '';
     const openSceneMode = contextPack.episode.sceneMode ?? 'normal';
     const openSceneModeDirective = SCENE_MODE_META[openSceneMode].narratorDirective;
+    const openEmergencyBlock = buildEmergencyNotesBlock(contextPack.episode);
+    const openRelationsBlock = buildDirectRelationRecencyBlock(refreshedSnapshot, contextPack.presentCharacters);
     const openClockStamp = [
       `<INTERNAL_STATE>`,
       `Relógio oficial: ${refreshedSnapshot.timeline.currentInWorldDate} | Luz natural real: ${openDaylight} | Local: ${refreshedSnapshot.timeline.currentLocationName} | Recorte do episódio: até ${contextPack.episode.timeframe.endLimit} (restam ${formatDeltaLabel(openAvail)} na janela do episódio — isso é só o recorte do episódio, NÃO significa que está anoitecendo).`,
       `Status de Cena Ativo: ${openSceneModeDirective}`,
+      openEmergencyBlock,
+      openRelationsBlock,
+      `Estilo de diálogo: natural, direto e objetivo (ZERO enigmas, charadas ou melodrama gratuito; obedeça as TAGs de relação direta acima).`,
       `Obedeça rigorosamente este horário, a iluminação natural e o Status de Cena acima.${openRedoBlock}`,
       `REGRA INTERNA: NUNCA imprima, copie ou ecoe <INTERNAL_STATE> na resposta visível.`,
       `</INTERNAL_STATE>`,
-    ].join('\n');
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     const messages: ChatMessage[] = [
       {
@@ -1190,11 +1654,11 @@ export class AgentOrchestrator {
       },
       {
         role: 'system',
-        content: contextPack.contextText,
+        content: contextPack.staticContextText,
       },
       {
         role: 'system',
-        content: openClockStamp,
+        content: [contextPack.dynamicContextText, openClockStamp].filter(Boolean).join('\n\n'),
       },
       {
         role: 'user',
@@ -1215,7 +1679,7 @@ export class AgentOrchestrator {
     );
 
     const { prose, sceneState, combatUpdate } = parseNarratorDirectives(rawText, refreshedSnapshot.meta.system);
-    const speaker = detectSpeakingCharacter(refreshedSnapshot, prose, sceneState);
+    const speaker = detectSpeakingCharacter(refreshedSnapshot, prose, sceneState, contextPack.presentCharacters);
     const now = new Date().toISOString();
 
     const entry = await this.store.appendTranscript(campaignId, activeSeasonId, activeArcId, activeEpisodeId, {
@@ -1232,14 +1696,21 @@ export class AgentOrchestrator {
     });
 
     const updatedEpisode = await this.store.getEpisode(campaignId, activeSeasonId, activeArcId, activeEpisodeId);
+    const trackersBeforeOpen = structuredClone(updatedEpisode.combatTrackers ?? []);
     updatedEpisode.openingScene = prose;
     updatedEpisode.openingGenerated = true;
     if (combatUpdate) {
-      updatedEpisode.combatTrackers = applyCombatUpdateToTrackers(
+      const appliedTrackers = applyCombatUpdateToTrackers(
         refreshedSnapshot,
         updatedEpisode.combatTrackers ?? [],
-        combatUpdate
+        combatUpdate,
+        { nonRollCap: 10 }
       );
+      await this.store.writeRecord(campaignId, 'turn_effects', entry.id, {
+        entryId: entry.id,
+        combatTargetDiffs: computeCombatTargetDiffs(trackersBeforeOpen, appliedTrackers),
+      } satisfies TurnReversalSnapshot);
+      updatedEpisode.combatTrackers = overlayPreservedCombatNotes(appliedTrackers, opts.preservedCombatNotes);
     }
     await this.store.saveEpisode(campaignId, updatedEpisode);
 
@@ -1318,6 +1789,70 @@ export class AgentOrchestrator {
     if (episode.stagedRoll) rollResult = episode.stagedRoll;
     if (rollResult.requestId) episode.pendingRollRequest = null;
     episode.stagedRoll = undefined;
+
+    // Deterministic server-side combat resolution (executes ONCE at commit, NEVER during staging or prose regeneration!)
+    let combatCommitReversal: TurnReversalSnapshot | null = null;
+    let stateMutatedByCombat = false;
+    if (rollResult.system === 'hero_world_yze') {
+      const livePlayer = await this.store.getPlayer(campaignId);
+      if (livePlayer.system === 'hero_world_yze') {
+        if (isDeterministicCombatRoll(rollResult)) {
+          const trackersBefore = structuredClone(episode.combatTrackers ?? []);
+          const hpBefore = episode.playerCombatHp ?? null;
+          const advBefore = episode.combatAdvantageDice ?? null;
+          const out = resolveYzeCombatTurn({
+            player: livePlayer,
+            episode,
+            roll: rollResult,
+          });
+          episode.combatTrackers = out.nextTrackers;
+          episode.playerCombatHp = out.nextPlayerCombatHp;
+          episode.combatAdvantageDice = out.nextCombatAdvantageDice;
+          if (out.playerChanged) {
+            await this.store.savePlayer(campaignId, out.nextPlayer);
+          }
+          rollResult = {
+            ...rollResult,
+            combatResolution: out.resolution,
+          };
+          const diffs = computeCombatTargetDiffs(trackersBefore, out.nextTrackers);
+          combatCommitReversal = {
+            entryId: '',
+            ...(diffs.length > 0 ? { combatTargetDiffs: diffs } : {}),
+            playerCombatHpBefore: hpBefore,
+            playerCombatHpAfter: out.nextPlayerCombatHp,
+            combatAdvantageDiceBefore: advBefore,
+            combatAdvantageDiceAfter: out.nextCombatAdvantageDice,
+            ...(out.resolution.heavyBlowTriggered && out.resolution.constitutionKey && out.resolution.constitutionBefore !== undefined && out.resolution.constitutionAfter !== undefined
+              ? {
+                  playerAttributeKey: out.resolution.constitutionKey,
+                  playerAttributeCurrentBefore: out.resolution.constitutionBefore,
+                  playerAttributeCurrentAfter: out.resolution.constitutionAfter,
+                  playerStressBefore: livePlayer.stress,
+                  playerStressAfter: out.nextPlayer.stress,
+                }
+              : {}),
+          };
+          stateMutatedByCombat = true;
+        } else {
+          // Non-combat YZE roll: still consume used advantage dice or bank newly earned Advantage stunts
+          const stuntCounts = countYzeSelectedStunts(rollResult.selectedStunts);
+          const usedAdv = Math.min(episode.combatAdvantageDice ?? 0, Math.max(0, rollResult.advantageDiceUsed ?? 0));
+          if (usedAdv > 0 || stuntCounts.advantage > 0) {
+            const advBefore = episode.combatAdvantageDice ?? null;
+            const nextAdv = Math.min(6, Math.max(0, (episode.combatAdvantageDice ?? 0) - usedAdv) + stuntCounts.advantage);
+            episode.combatAdvantageDice = nextAdv;
+            combatCommitReversal = {
+              entryId: '',
+              combatAdvantageDiceBefore: advBefore,
+              combatAdvantageDiceAfter: nextAdv,
+            };
+            stateMutatedByCombat = true;
+          }
+        }
+      }
+    }
+
     await this.store.writeRecord(campaignId, 'rolls', rollResult.id, {
       seasonId: activeSeasonId, arcId: activeArcId, episodeId: activeEpisodeId,
     });
@@ -1332,14 +1867,24 @@ export class AgentOrchestrator {
       timestamp: new Date().toISOString(),
     });
 
+    if (combatCommitReversal) {
+      combatCommitReversal.entryId = rollEntry.id;
+      await this.store.writeRecord(campaignId, 'turn_effects', rollEntry.id, combatCommitReversal);
+    }
+
     if (!resolveWithNarrator) {
       return { rollEntry };
     }
 
+    // Refresh snapshot when combat commit mutated trackers, HP, Constitution, or Stress so Narrator sees exact updated state!
+    const narratorSnapshot = stateMutatedByCombat
+      ? await sceneSnapshot(this.store, campaignId, formatted)
+      : snapshot;
+
     const reply = await this.streamNarratorReply(
       campaignId,
       settings,
-      snapshot,
+      narratorSnapshot,
       activeSeasonId,
       activeArcId,
       activeEpisodeId,
@@ -1365,13 +1910,24 @@ export class AgentOrchestrator {
     latestInput: string,
     latestRoll: RollResult | null,
     onToken: (chunk: string) => void,
-    redoInstruction?: string
+    redoInstruction?: string,
+    preservedCombatNotes?: Map<string, PreservedManualCombatNote>
   ): Promise<{ entry: TranscriptEntry; rollRequest: RollRequest | null }> {
-    const [transcript, chronicle, activeEpisodeSummary] = await Promise.all([
-      this.store.getTranscript(campaignId, seasonId, arcId, episodeId, 24),
+    const [fullTranscript, chronicle, activeEpisodeSummary] = await Promise.all([
+      this.store.getTranscript(campaignId, seasonId, arcId, episodeId),
       loadNarrativeChronicle(this.store, campaignId, snapshot),
       this.store.getEpisodeSummary(campaignId, seasonId, arcId, episodeId),
     ]);
+    const windowStart = computeStableTranscriptWindowStart(fullTranscript.length, fullTranscript);
+    const transcript = fullTranscript.slice(windowStart);
+    const rollingSummary = await this.loadValidRollingSummary(
+      campaignId,
+      seasonId,
+      arcId,
+      episodeId,
+      transcript,
+      windowStart
+    );
     const contextPack = buildNarratorContextPack(
       snapshot,
       seasonId,
@@ -1380,7 +1936,8 @@ export class AgentOrchestrator {
       transcript,
       chronicle.recentEpisodesInArc,
       activeEpisodeSummary,
-      chronicle
+      chronicle,
+      rollingSummary
     );
 
     const messages: ChatMessage[] = [
@@ -1396,12 +1953,12 @@ export class AgentOrchestrator {
       },
       {
         role: 'system',
-        content: contextPack.contextText,
+        content: contextPack.staticContextText,
       },
     ];
 
-    // Feed last 24 transcript entries cleanly
-    const recent = transcript.slice(-24);
+    // Feed block-strided transcript window (~60..71 entries) so GPU KV-cache stays 100% warm across 11/12 consecutive turns!
+    const recent = transcript;
     for (const item of recent) {
       if (item.role === 'player' || item.role === 'roll_result') {
         messages.push({ role: 'user', content: item.content });
@@ -1430,14 +1987,14 @@ export class AgentOrchestrator {
       ? `\nCORREÇÃO OBRIGATÓRIA DO JOGADOR PARA REFAZER ESTA RESPOSTA:\n- O que corrigir / motivo do redo: ${redoInstruction.trim()}\n- Obedeça 100% esta correção nesta nova resposta. NÃO repita o erro apontado e NUNCA mencione, comente ou quebre a quarta parede sobre esta instrução.`
       : '';
     const roomDetailLine = activeSubForStamp
-      ? `\nSala em foco: ${activeSubForStamp.name}${activeSubForStamp.floorOrWing ? ` (${activeSubForStamp.floorOrWing})` : ''} — ${activeSubForStamp.description}${activeSubForStamp.notableObjects.length ? ` | Objetos: ${activeSubForStamp.notableObjects.join(', ')}` : ''}`
+      ? `\nSala em foco: ${activeSubForStamp.name}${activeSubForStamp.floorOrWing ? ` (${activeSubForStamp.floorOrWing})` : ''}${activeSubForStamp.description ? ` — ${activeSubForStamp.description}` : ''}${activeSubForStamp.currentState ? ` | Agora: ${activeSubForStamp.currentState}` : ''}${activeSubForStamp.notableObjects.length ? ` | Objetos: ${activeSubForStamp.notableObjects.join(', ')}` : ''}`
       : '';
     const activeSceneMode = contextPack.episode.sceneMode ?? 'normal';
     const sceneModeDirective = SCENE_MODE_META[activeSceneMode].narratorDirective;
-    // Extract immutable physical traits of present NPCs (e.g. wheelchair/paraplegic, blind, ruby visor)
+    // Extract immutable physical traits ONLY of physically present NPCs (never off-screen mentions!)
     // and place them right inside <INTERNAL_STATE> (peak recency attention) with POSITIVE movement verbs!
     const immutablePhysicalReminders: string[] = [];
-    for (const ch of snapshot.characters) {
+    for (const ch of contextPack.presentCharacters) {
       const combined = `${ch.appearance ?? ''} ${ch.weaknesses ?? ''}`;
       if (/parapl[eé]gic|cadeira de rodas/i.test(combined)) {
         immutablePhysicalReminders.push(
@@ -1459,30 +2016,61 @@ export class AgentOrchestrator {
         ? `Traços físicos imutáveis em cena (OBRIGATÓRIO):\n- ${immutablePhysicalReminders.slice(0, 4).join('\n- ')}`
         : '';
     const currentTrackers = contextPack.episode.combatTrackers ?? [];
+    // If the player committed a roll with "Apenas Registrar no Log (Sem Narrar)" and then wrote their own narration
+    // immediately after it, link that preceding roll automatically (with 0 extra disk reads!) so the Narrator gets
+    // the exact server combat resolution and cannot double-count player attack damage in <COMBAT_UPDATE>.
+    const precedingLogOnlyRoll: RollResult | null = (() => {
+      if (latestRoll) return null;
+      const last = transcript.at(-1);
+      const prev = transcript.at(-2);
+      if (last?.role === 'player' && prev?.role === 'roll_result' && prev.rollResult) {
+        return prev.rollResult;
+      }
+      return null;
+    })();
+    const effectiveRoll = latestRoll ?? precedingLogOnlyRoll;
+    const serverCombatResolution =
+      effectiveRoll?.system === 'hero_world_yze' ? effectiveRoll.combatResolution : undefined;
     const combatReminderBlock =
-      activeSceneMode !== 'normal' || currentTrackers.length > 0
+      activeSceneMode !== 'normal' || currentTrackers.length > 0 || Boolean(serverCombatResolution)
         ? [
             currentTrackers.length > 0
               ? `Placar de Combate Atual: ${currentTrackers
                   .map((t) => `${t.name} (${t.currentSuccesses}/${t.requiredSuccesses} sucessos · ${t.status === 'defeated' ? 'DERROTADO' : t.status === 'staggered' ? 'ABALADO' : 'DE PÉ'})`)
                   .join(' | ')}`
               : `Placar de Combate Atual: vazio (nenhum alvo cadastrado ainda).`,
-            latestRoll && latestRoll.system === 'hero_world_yze' && latestRoll.successes > 0
-              ? `Rolagem confirmada neste turno: ${latestRoll.successes} sucesso(s). Se acertou algum alvo do Placar, inclua "addSuccesses": ${latestRoll.successes} para ele no <COMBAT_UPDATE>.`
-              : '',
-            `OBRIGATÓRIO EM ${activeSceneMode.toUpperCase()}: ao final da resposta (junto a <SCENE_STATE>), inclua a tag <COMBAT_UPDATE>{"targets":[{"name":"Nome Exato do Inimigo","threatLevel":5,"constitution":6,"addSuccesses":0,"notes":"estado tático"}]}</COMBAT_UPDATE> sempre que houver inimigos ativos, dano confirmado ou reforços — ou <COMBAT_UPDATE>{"clear":true}</COMBAT_UPDATE> se o combate/simulação foi encerrado.`,
+            serverCombatResolution
+              ? formatCombatResolutionForNarrator(serverCombatResolution, activeSceneMode, snapshot.player.name)
+              : effectiveRoll && effectiveRoll.system === 'hero_world_yze' && effectiveRoll.successes > 0
+                ? `Rolagem confirmada neste turno: ${effectiveRoll.successes} sucesso(s). Se acertou algum alvo do Placar, inclua "addSuccesses": ${effectiveRoll.successes} para ele no <COMBAT_UPDATE>.`
+                : '',
+            serverCombatResolution
+              ? `OPCIONAL EM ${activeSceneMode.toUpperCase()}: só inclua <COMBAT_UPDATE> se um NOVO reforço entrar em cena ("addSuccesses":0), se um NPC aliado acertar ("source":"ally") ou <COMBAT_UPDATE>{"clear":true}</COMBAT_UPDATE> se o combate terminou.`
+              : `OBRIGATÓRIO EM ${activeSceneMode.toUpperCase()}: ao final da resposta (junto a <SCENE_STATE>), inclua a tag <COMBAT_UPDATE>{"targets":[{"name":"Nome Exato do Inimigo","threatLevel":5,"constitution":6,"addSuccesses":0,"notes":"estado tático"}]}</COMBAT_UPDATE> sempre que houver inimigos ativos, dano confirmado ou reforços — ou <COMBAT_UPDATE>{"clear":true}</COMBAT_UPDATE> se o combate/simulação foi encerrado.`,
           ]
             .filter(Boolean)
             .join('\n')
         : '';
+    const emergencyNotesBlock = buildEmergencyNotesBlock(contextPack.episode);
+    const directRelationsRecencyBlock = buildDirectRelationRecencyBlock(snapshot, contextPack.presentCharacters);
+    const repetitionHint = buildNarrativeRepetitionHint(recent, [
+      snapshot.player.name,
+      ...(snapshot.player.system === 'hero_world_yze' ? [snapshot.player.codename] : []),
+      ...snapshot.characters.map(c => c.name),
+      ...snapshot.locations.map(l => l.name),
+    ]);
     const clockStamp = [
+      contextPack.dynamicContextText,
       `<INTERNAL_STATE>`,
       `Relógio oficial: ${liveClock.currentInWorldDate}${liveClock.clockProvisional ? ' (provisório)' : ''} | Luz natural real: ${daylightDesc}`,
       `Local: ${liveClock.currentLocationName} | Janela do Episódio: até ${contextPack.episode.timeframe.endLimit} (restam ${formatDeltaLabel(liveAvail)} no recorte do episódio — NÃO confunda o fim da janela do episódio com pôr do sol ou fim do dia!)${roomDetailLine}${manualClockOverrideLine}${redoGuidanceBlock}`,
       `Status de Cena Ativo: ${sceneModeDirective}`,
+      emergencyNotesBlock,
+      directRelationsRecencyBlock,
       physicalTraitsBlock,
       combatReminderBlock,
-      `Lembrete de cena (Author's Note): Narre SEMPRE em 2ª pessoa ("você") e obedeça o Status de Cena acima. Abra direto na ação, som ou fala (PROIBIDO abrir com "O silêncio da mansão é interrompido...", "O silêncio que se segue...", "O peso de...", "A tensão é palpável" ou "Não era apenas X, era Y"). Conduza os beats do episódio com ritmo firme — PROIBIDO inventar ameaças paralelas repetitivas, esfriar conflitos cedo, mandar o protagonista ir dormir ou fazer NPCs saírem no meio do atrito. Em treinos e lutas, narre impacto físico e técnica crua sem puxar socos. Fiel à voz, traços físicos permanentes e 6 eixos de cada NPC. CORTE SECO após a última fala/ação: PROIBIDO resumo filosófico ou menu "O que você faz? A, B ou C?". Use tags limpas [[NARRATOR]] e [[NPC:id_exato]] e informe "timeCategory" no <SCENE_STATE>.`,
+      repetitionHint,
+      `Lembrete de cena (Author's Note): Narre SEMPRE em 2ª pessoa ("você") e obedeça o Status de Cena acima. Abra direto na ação, som ou fala (PROIBIDO abrir com "O silêncio da mansão é interrompido...", "O silêncio que se segue...", "O peso de...", "A tensão é palpável" ou "Não era apenas X, era Y"). DIÁLOGOS DIRETOS E CLAROS: personagens falam de forma objetiva o que pensam e querem — PROIBIDO responder por enigmas, charadas, meias-palavras crípticas ou melodrama exagerado em conversas normais. RELAÇÕES MANDAM NO TRATO: obedeça as TAGs de relação direta acima (NPCs ácidos/sarcásticos com Afinidade/Respeito/Confiança altos demonstram lealdade, abertura e cumplicidade reais, não frieza de estranho). Conduza os beats do episódio com ritmo firme — PROIBIDO inventar ameaças paralelas repetitivas, esfriar conflitos cedo, mandar o protagonista ir dormir ou fazer NPCs saírem no meio do atrito. Em treinos e lutas, narre impacto físico e técnica crua sem puxar socos. Fiel à voz e traços físicos permanentes de cada NPC. CORTE SECO após a última fala/ação: PROIBIDO resumo filosófico ou menu "O que você faz? A, B ou C?". Use tags limpas [[NARRATOR]] e [[NPC:id_exato]] e informe "timeCategory" no <SCENE_STATE>.`,
       `REGRA INTERNA: NUNCA imprima, copie ou ecoe <INTERNAL_STATE> nem linhas de relógio/status do servidor na sua resposta visível.`,
       `</INTERNAL_STATE>`,
     ]
@@ -1533,6 +2121,11 @@ export class AgentOrchestrator {
     await this.store.saveTimeline(campaignId, updatedTimeline);
 
     // Auto-sync activeSubLocationId or activeLocationId if the Narrator's locationName matches a room or hydrated destination
+    const liveWorldState = await this.store.getWorldState(campaignId);
+    const liveEpisodeBefore = await this.store.getEpisode(campaignId, seasonId, arcId, episodeId);
+    const reversal: TurnReversalSnapshot = { entryId: '' };
+    let hasReversibleSideEffects = false;
+
     const activeLocObj = snapshot.locations[0];
     if (sceneState?.locationName?.trim()) {
       const normLoc = sceneState.locationName
@@ -1556,9 +2149,12 @@ export class AgentOrchestrator {
         });
         if (matchedSub) {
           matchedRoom = true;
-          if (matchedSub.id !== snapshot.worldState.activeSubLocationId) {
+          if (matchedSub.id !== liveWorldState.activeSubLocationId) {
+            reversal.activeSubLocationIdBefore = liveWorldState.activeSubLocationId;
+            reversal.activeSubLocationIdAfter = matchedSub.id;
+            hasReversibleSideEffects = true;
             await this.store.saveWorldState(campaignId, {
-              ...snapshot.worldState,
+              ...liveWorldState,
               activeSubLocationId: matchedSub.id,
             });
           }
@@ -1578,9 +2174,16 @@ export class AgentOrchestrator {
             (baseName.length >= 5 && normLoc.includes(baseName))
           );
         });
-        if (arrivedDest && arrivedDest.id !== snapshot.worldState.activeLocationId) {
+        if (arrivedDest && arrivedDest.id !== liveWorldState.activeLocationId) {
+          reversal.activeLocationIdBefore = liveWorldState.activeLocationId;
+          reversal.activeLocationIdAfter = arrivedDest.id;
+          reversal.activeSubLocationIdBefore = liveWorldState.activeSubLocationId;
+          reversal.activeSubLocationIdAfter = '';
+          reversal.featuredLocationIdBefore = liveEpisodeBefore.featuredLocationId;
+          reversal.featuredLocationIdAfter = arrivedDest.id;
+          hasReversibleSideEffects = true;
           await this.store.saveWorldState(campaignId, {
-            ...snapshot.worldState,
+            ...liveWorldState,
             activeLocationId: arrivedDest.id,
             activeSubLocationId: '',
           });
@@ -1591,7 +2194,7 @@ export class AgentOrchestrator {
       }
     }
 
-    const speaker = detectSpeakingCharacter(snapshot, prose, sceneState);
+    const speaker = detectSpeakingCharacter(snapshot, prose, sceneState, contextPack.presentCharacters);
 
     const entry = await this.store.appendTranscript(campaignId, seasonId, arcId, episodeId, {
       id: `msg_${crypto.randomUUID().slice(0, 8)}`,
@@ -1607,6 +2210,7 @@ export class AgentOrchestrator {
       locationName: updatedTimeline.currentLocationName,
       timestamp: now,
     });
+    reversal.entryId = entry.id;
 
     if (rollRequest || combatUpdate) {
       const episode = await this.store.getEpisode(campaignId, seasonId, arcId, episodeId);
@@ -1614,11 +2218,26 @@ export class AgentOrchestrator {
         episode.pendingRollRequest = rollRequest;
       }
       if (combatUpdate) {
-        episode.combatTrackers = applyCombatUpdateToTrackers(
+        const trackersBefore = structuredClone(episode.combatTrackers ?? []);
+        const rollValidation =
+          effectiveRoll?.system === 'hero_world_yze' && effectiveRoll.combatResolution?.action === 'attack'
+            ? { confirmedPlayerSuccesses: 0 }
+            : effectiveRoll?.system === 'hero_world_yze'
+              ? { confirmedPlayerSuccesses: effectiveRoll.successes }
+              : { nonRollCap: 10 };
+        const appliedTrackers = applyCombatUpdateToTrackers(
           snapshot,
           episode.combatTrackers ?? [],
-          combatUpdate
+          combatUpdate,
+          rollValidation
         );
+        const diffs = computeCombatTargetDiffs(trackersBefore, appliedTrackers);
+        if (diffs.length > 0) {
+          reversal.combatTargetDiffs = diffs;
+          hasReversibleSideEffects = true;
+        }
+        // Preserve any manual tactical note the player added to a recreated target during Regenerate
+        episode.combatTrackers = overlayPreservedCombatNotes(appliedTrackers, preservedCombatNotes);
       }
       await this.store.saveEpisode(campaignId, episode);
 
@@ -1633,22 +2252,39 @@ export class AgentOrchestrator {
       }
     }
 
+    if (hasReversibleSideEffects) {
+      await this.store.writeRecord(campaignId, 'turn_effects', entry.id, reversal);
+    }
+
     if (useAsyncKeeperClock && !this.inFlightClockSync.has(campaignId)) {
       const fullTranscript = await this.store.getTranscript(campaignId, seasonId, arcId, episodeId);
+      // Scan backwards collecting provisional narrator turns; do NOT break on fixed roll-resolution intervals!
+      // Stop only at an explicit confirmed anchor (Keeper batch, manual adjustment, or episode opening).
       const provisionalNarratorIndices: number[] = [];
       for (let i = fullTranscript.length - 1; i >= 0; i--) {
         const t = fullTranscript[i];
-        if (t.role === 'narrator') {
-          if (t.clockProvisional) {
-            provisionalNarratorIndices.unshift(i);
-          } else {
-            break;
-          }
+        if (t.role !== 'narrator') continue;
+        if (t.clockProvisional) {
+          provisionalNarratorIndices.unshift(i);
+        } else if (t.clockReason === FIXED_INTERVAL_CLOCK_REASON) {
+          continue;
+        } else {
+          break;
         }
       }
 
       if (provisionalNarratorIndices.length >= KEEPER_CLOCK_BATCH_TURNS) {
         const firstProvIdx = provisionalNarratorIndices[0];
+        const lastProvIdx = provisionalNarratorIndices[provisionalNarratorIndices.length - 1];
+        // Count ONLY fixed roll intervals strictly INSIDE the batch span (firstProvIdx, lastProvIdx);
+        // any fixed roll BEFORE firstProvIdx is already baked into prevConfirmedEntry (batchBaseTimeline)!
+        let fixedMinutesInSpan = 0;
+        for (let i = firstProvIdx + 1; i < lastProvIdx; i++) {
+          const t = fullTranscript[i];
+          if (t.role === 'narrator' && !t.clockProvisional && t.clockReason === FIXED_INTERVAL_CLOCK_REASON) {
+            fixedMinutesInSpan += t.elapsedMinutes ?? 1;
+          }
+        }
         // Include the player message immediately preceding the first provisional narrator reply
         let sliceStart = firstProvIdx;
         if (sliceStart > 0 && (fullTranscript[sliceStart - 1].role === 'player' || fullTranscript[sliceStart - 1].role === 'roll_result')) {
@@ -1656,10 +2292,9 @@ export class AgentOrchestrator {
         }
         const batchSlice = fullTranscript.slice(sliceStart);
         const batchEntryIds = provisionalNarratorIndices.map((idx) => fullTranscript[idx].id);
-        const provisionalTotalMinutes = provisionalNarratorIndices.reduce(
-          (sum, idx) => sum + (fullTranscript[idx].elapsedMinutes ?? 0),
-          0
-        );
+        const provisionalTotalMinutes =
+          provisionalNarratorIndices.reduce((sum, idx) => sum + (fullTranscript[idx].elapsedMinutes ?? 0), 0) +
+          fixedMinutesInSpan;
 
         // Anchor the exact physical clock right BEFORE the first provisional turn in this batch
         const prevConfirmedEntry = fullTranscript
@@ -1678,6 +2313,7 @@ export class AgentOrchestrator {
               baseTimeline.currentLocationName
             );
         const batchAvailable = remainingMinutes(batchBaseTimeline, contextPack.episode.timeframe.endLimit);
+        const expectedClockRevision = updatedTimeline.clockRevision ?? 0;
 
         // Fire-and-forget background Timekeeper reconciliation for this 5-turn (10-message) batch!
         this.inFlightClockSync.add(campaignId);
@@ -1686,6 +2322,7 @@ export class AgentOrchestrator {
           seasonId,
           arcId,
           episodeId,
+          expectedClockRevision,
           batchEntryIds,
           batchEntries: batchSlice,
           baseTimeline: batchBaseTimeline,
@@ -1704,6 +2341,23 @@ export class AgentOrchestrator {
       }
     }
 
+    // Background Sliding Provisional Summary (Keeper):
+    // Fires ONLY once entries have actually exited the block-strided live window (0 disk reads on short episodes!)
+    if (
+      windowStart > 0 &&
+      settings.agents.keeper.provider !== 'mock' &&
+      !this.inFlightRollingSummary.has(campaignId)
+    ) {
+      this.inFlightRollingSummary.add(campaignId);
+      void this.refreshRollingEpisodeSummary(campaignId, seasonId, arcId, episodeId)
+        .catch(() => {
+          // Never interrupt play if background provisional summary fails
+        })
+        .finally(() => {
+          this.inFlightRollingSummary.delete(campaignId);
+        });
+    }
+
     return { entry, rollRequest };
   }
 
@@ -1716,6 +2370,7 @@ export class AgentOrchestrator {
     seasonId: string;
     arcId: string;
     episodeId: string;
+    expectedClockRevision?: number;
     batchEntryIds: string[];
     batchEntries: TranscriptEntry[];
     baseTimeline: Timeline;
@@ -1765,50 +2420,171 @@ export class AgentOrchestrator {
     }
 
     return this.store.transact(params.campaignId, async () => {
+      // Guard 1: Verify scene key is still the active episode and still active (never mutate the NEXT episode!)
+      const meta = await this.store.getCampaignMeta(params.campaignId);
+      if (
+        meta.activeSeasonId !== params.seasonId ||
+        meta.activeArcId !== params.arcId ||
+        meta.activeEpisodeId !== params.episodeId
+      ) {
+        return null;
+      }
+      const episode = await this.store.getEpisode(
+        params.campaignId,
+        params.seasonId,
+        params.arcId,
+        params.episodeId
+      );
+      if (episode.status !== 'active') return null;
+
+      // Guard 2: Verify clockRevision has not been invalidated by manual clock adjust, undo, redo, or episode transition
+      const currentTl = await this.store.getTimeline(params.campaignId);
+      if (
+        params.expectedClockRevision !== undefined &&
+        (currentTl.clockRevision ?? 0) !== params.expectedClockRevision
+      ) {
+        return null;
+      }
+
       const transcript = await this.store.getTranscript(
         params.campaignId,
         params.seasonId,
         params.arcId,
         params.episodeId
       );
-      const batchIdSet = new Set(params.batchEntryIds);
-      const matchedIndices: number[] = [];
-      for (let i = 0; i < transcript.length; i++) {
-        if (batchIdSet.has(transcript[i].id)) matchedIndices.push(i);
-      }
-      if (matchedIndices.length === 0) return null; // Batch was undone/deleted while Keeper was running
 
+      // Guard 3: Verify ALL batch entry IDs still exist in exact order and are still provisional
+      const matchedIndices: number[] = [];
+      let searchFrom = 0;
+      for (const expectedId of params.batchEntryIds) {
+        let foundIdx = -1;
+        for (let i = searchFrom; i < transcript.length; i++) {
+          if (transcript[i].id === expectedId) {
+            foundIdx = i;
+            break;
+          }
+        }
+        if (foundIdx < 0 || !transcript[foundIdx].clockProvisional) {
+          return null;
+        }
+        matchedIndices.push(foundIdx);
+        searchFrom = foundIdx + 1;
+      }
+      if (matchedIndices.length !== params.batchEntryIds.length) return null;
+
+      const firstBatchIdx = matchedIndices[0];
       const lastBatchIdx = matchedIndices[matchedIndices.length - 1];
-      const realTotal = keeperResult
+
+      // Inspect every narrator entry in [firstBatchIdx .. lastBatchIdx] to identify locked intervals
+      // (fixed roll resolutions + explicit player durations "- tempo -") that Keeper MUST preserve.
+      interface SpanNarratorEntry {
+        idx: number;
+        originalMinutes: number;
+        locked: boolean;
+      }
+      const spanNarratorEntries: SpanNarratorEntry[] = [];
+      let lockedMinutes = 0;
+      for (let i = firstBatchIdx; i <= lastBatchIdx; i++) {
+        const t = transcript[i];
+        if (t.role !== 'narrator') continue;
+        const origMin = Math.max(0, t.elapsedMinutes ?? 0);
+        let isExplicitDuration = false;
+        for (let j = i - 1; j >= 0; j--) {
+          if (transcript[j].role === 'narrator') break;
+          if (transcript[j].role === 'player') {
+            isExplicitDuration = extractExplicitActionDuration(transcript[j].content) !== null;
+            break;
+          }
+        }
+        const locked = !t.clockProvisional || isExplicitDuration;
+        if (locked) lockedMinutes += origMin;
+        spanNarratorEntries.push({ idx: i, originalMinutes: origMin, locked });
+      }
+
+      let realTotal = keeperResult
         ? Math.min(Math.max(0, Math.round(keeperResult.elapsedMinutes)), params.availableMinutes)
         : params.provisionalMinutes;
+
+      // Guard 4a: Never shrink below locked explicit player durations + fixed roll intervals in this span
+      if (realTotal < lockedMinutes) {
+        realTotal = Math.min(lockedMinutes, params.availableMinutes);
+      }
+
+      // Guard 4b: If newer narrator turns already arrived and were narrated after this batch,
+      // preserve the reference clock that already served as the narrated time (never jump backwards!).
+      const hasNewerNarratorTurns = transcript
+        .slice(lastBatchIdx + 1)
+        .some((t) => t.role === 'narrator');
+      if (hasNewerNarratorTurns && transcript[lastBatchIdx].inWorldClock) {
+        const batchEndShownToLaterTurns = syncTimelineFromString(
+          params.baseTimeline,
+          transcript[lastBatchIdx].inWorldClock!
+        );
+        const minTotalToPreserve = Math.max(
+          0,
+          timelineTotalMinutes(batchEndShownToLaterTurns) - timelineTotalMinutes(params.baseTimeline)
+        );
+        if (realTotal < minTotalToPreserve) {
+          realTotal = Math.min(minTotalToPreserve, params.availableMinutes);
+        }
+      }
+
       const hitLimit = keeperResult ? keeperResult.elapsedMinutes > params.availableMinutes : false;
       const realReason = hitLimit
         ? 'Limite do episódio atingido. Encerre para continuar.'
         : keeperResult?.timeReason?.trim() || params.provisionalReason;
       const realLocation = keeperResult?.locationName?.trim() || params.fallbackLocation;
 
-      const confirmedBatchEnd = advanceTimelineClock(
-        params.baseTimeline,
-        realTotal,
-        realReason,
-        realLocation
-      );
+      // Distribute flexible budget monotonically across unlocked provisional entries using largest-remainder,
+      // then recompute EVERY narrator entry's elapsedMinutes + inWorldClock across [firstBatchIdx .. lastBatchIdx]
+      // so timestamps are strictly non-decreasing and Undo NEVER jumps forward!
+      const assignedByIdx = new Map<number, number>();
+      let lockedBudgetLeft = realTotal;
+      for (const item of spanNarratorEntries) {
+        if (item.locked) {
+          const appliedLocked = Math.min(item.originalMinutes, Math.max(0, lockedBudgetLeft));
+          assignedByIdx.set(item.idx, appliedLocked);
+          lockedBudgetLeft -= appliedLocked;
+        }
+      }
+      const unlockedEntries = spanNarratorEntries.filter((e) => !e.locked);
+      if (unlockedEntries.length > 0) {
+        const flexBudget = Math.max(0, lockedBudgetLeft);
+        const totalWeight = unlockedEntries.reduce((s, e) => s + Math.max(1, e.originalMinutes), 0);
+        const shares = unlockedEntries.map((e) => {
+          const exact = (flexBudget * Math.max(1, e.originalMinutes)) / totalWeight;
+          const floor = Math.floor(exact);
+          return { idx: e.idx, floor, frac: exact - floor };
+        });
+        const remainder = flexBudget - shares.reduce((s, r) => s + r.floor, 0);
+        const order = [...shares].sort((a, b) => (b.frac !== a.frac ? b.frac - a.frac : b.idx - a.idx));
+        for (let k = 0; k < remainder && k < order.length; k++) {
+          order[k].floor += 1;
+        }
+        for (const r of shares) {
+          assignedByIdx.set(r.idx, r.floor);
+        }
+      }
 
-      // Clear provisional flag across all turns in the reconciled batch and stamp confirmed end clock
-      for (const idx of matchedIndices) {
-        transcript[idx] = {
-          ...transcript[idx],
+      let spanTl: Timeline = params.baseTimeline;
+      for (const item of spanNarratorEntries) {
+        const stepMin = assignedByIdx.get(item.idx) ?? 0;
+        const isLast = item.idx === lastBatchIdx;
+        const entryLoc = isLast ? realLocation : (transcript[item.idx].locationName || spanTl.currentLocationName);
+        const entryReason = isLast
+          ? `Keeper (${matchedIndices.length} turnos: +${realTotal} min · ${realReason})`
+          : (transcript[item.idx].clockReason || realReason);
+        spanTl = advanceTimelineClock(spanTl, stepMin, entryReason, entryLoc);
+        transcript[item.idx] = {
+          ...transcript[item.idx],
+          elapsedMinutes: stepMin,
+          inWorldClock: spanTl.currentInWorldDate,
           clockProvisional: false,
+          clockReason: entryReason,
+          locationName: spanTl.currentLocationName,
         };
       }
-      transcript[lastBatchIdx] = {
-        ...transcript[lastBatchIdx],
-        inWorldClock: confirmedBatchEnd.currentInWorldDate,
-        clockProvisional: false,
-        clockReason: `Keeper (${matchedIndices.length} turnos: +${realTotal} min · ${realReason})`,
-        locationName: confirmedBatchEnd.currentLocationName,
-      };
+      const confirmedBatchEnd = spanTl;
 
       // If newer provisional turns arrived while Keeper was reconciling, re-anchor them smoothly on top of confirmedBatchEnd!
       let runningTl: Timeline = confirmedBatchEnd;
@@ -1838,7 +2614,6 @@ export class AgentOrchestrator {
         transcript
       );
 
-      const currentTl = await this.store.getTimeline(params.campaignId);
       const savedTl: Timeline = {
         ...currentTl,
         calendarLabel: runningTl.calendarLabel,
@@ -1871,12 +2646,154 @@ export class AgentOrchestrator {
     arcId: string,
     episodeId: string,
     trimmed: TranscriptEntry[],
-    reasonLabel: string
+    removedEntries: TranscriptEntry[],
+    reasonLabel: string,
+    isRegenerate = false
   ) {
     await this.store.replaceTranscript(campaignId, seasonId, arcId, episodeId, trimmed);
     await this.store.clearTurnReceipts(campaignId);
 
     const episode = await this.store.getEpisode(campaignId, seasonId, arcId, episodeId);
+    let worldState = await this.store.getWorldState(campaignId);
+    let worldStateDirty = false;
+
+    let locationReverted = false;
+    let locationHadManualOverride = false;
+    const preservedManualNotes = new Map<string, PreservedManualCombatNote>();
+    // Reverse side effects (per-target combatTrackers, activeLocationId, activeSubLocationId, featuredLocationId)
+    // ONLY on fields touched by the trimmed reply, preserving unrelated manual edits (e.g. another enemy added or manual note).
+    for (let i = removedEntries.length - 1; i >= 0; i--) {
+      const removed = removedEntries[i];
+      if (removed.role !== 'narrator' && removed.role !== 'roll_result') continue;
+      const eff = await this.store.readRecord<TurnReversalSnapshot>(campaignId, 'turn_effects', removed.id);
+      if (!eff) continue;
+      if (eff.combatTargetDiffs && eff.combatTargetDiffs.length > 0) {
+        const nextTrackers = [...(episode.combatTrackers ?? [])];
+        for (const diff of eff.combatTargetDiffs) {
+          const curIdx = nextTrackers.findIndex((t) => t.id === diff.targetId);
+          const cur = curIdx >= 0 ? nextTrackers[curIdx] : null;
+          if (diff.before === null && diff.after !== null) {
+            // Target was created by this reply
+            if (cur && cur.currentSuccesses === diff.after.currentSuccesses && cur.status === diff.after.status) {
+              if (isRegenerate && cur.notes !== diff.after.notes) {
+                preservedManualNotes.set(diff.targetId, {
+                  targetId: diff.targetId,
+                  targetName: cur.name,
+                  notes: cur.notes,
+                });
+              }
+              nextTrackers.splice(curIdx, 1);
+            } else if (cur && isRegenerate) {
+              throw new CampaignBusy(
+                `O placar de combate do alvo "${diff.targetName}" foi editado manualmente após esta resposta. Ajuste ou desfaça a edição manual antes de refazer para evitar dano duplicado.`
+              );
+            }
+          } else if (diff.before !== null && diff.after !== null) {
+            // Target existed before and was modified by this reply
+            if (cur && cur.currentSuccesses === diff.after.currentSuccesses && cur.status === diff.after.status) {
+              const keptNotes = cur.notes !== diff.after.notes ? cur.notes : diff.before.notes;
+              if (isRegenerate && cur.notes !== diff.after.notes) {
+                preservedManualNotes.set(diff.targetId, {
+                  targetId: diff.targetId,
+                  targetName: cur.name,
+                  notes: cur.notes,
+                });
+              }
+              nextTrackers[curIdx] = {
+                ...structuredClone(diff.before),
+                notes: keptNotes,
+              };
+            } else if (isRegenerate && (!cur || cur.currentSuccesses !== diff.before.currentSuccesses)) {
+              throw new CampaignBusy(
+                `O placar de combate do alvo "${diff.targetName}" foi editado manualmente após esta resposta. Ajuste ou desfaça a edição manual antes de refazer para evitar dano duplicado.`
+              );
+            }
+          } else if (diff.before !== null && diff.after === null) {
+            // Target was cleared by this reply
+            if (!cur) {
+              nextTrackers.push(structuredClone(diff.before));
+            }
+          }
+        }
+        episode.combatTrackers = nextTrackers;
+      } else if (
+        eff.combatTrackersBefore !== undefined &&
+        eff.combatTrackersAfter !== undefined &&
+        JSON.stringify(episode.combatTrackers ?? []) === JSON.stringify(eff.combatTrackersAfter)
+      ) {
+        episode.combatTrackers = eff.combatTrackersBefore;
+      }
+      if (
+        eff.featuredLocationIdBefore !== undefined &&
+        eff.featuredLocationIdAfter !== undefined &&
+        episode.featuredLocationId === eff.featuredLocationIdAfter
+      ) {
+        episode.featuredLocationId = eff.featuredLocationIdBefore;
+      }
+      if (eff.activeLocationIdBefore !== undefined && eff.activeLocationIdAfter !== undefined) {
+        if (worldState.activeLocationId === eff.activeLocationIdAfter) {
+          worldState = { ...worldState, activeLocationId: eff.activeLocationIdBefore };
+          worldStateDirty = true;
+          locationReverted = true;
+        } else {
+          locationHadManualOverride = true;
+        }
+      }
+      if (
+        eff.activeSubLocationIdBefore !== undefined &&
+        eff.activeSubLocationIdAfter !== undefined &&
+        worldState.activeSubLocationId === eff.activeSubLocationIdAfter
+      ) {
+        worldState = { ...worldState, activeSubLocationId: eff.activeSubLocationIdBefore };
+        worldStateDirty = true;
+      }
+      if (
+        eff.playerCombatHpBefore !== undefined &&
+        eff.playerCombatHpAfter !== undefined &&
+        (episode.playerCombatHp ?? null) === eff.playerCombatHpAfter
+      ) {
+        episode.playerCombatHp = eff.playerCombatHpBefore === null ? undefined : eff.playerCombatHpBefore;
+      }
+      if (
+        eff.combatAdvantageDiceBefore !== undefined &&
+        eff.combatAdvantageDiceAfter !== undefined &&
+        (episode.combatAdvantageDice ?? null) === eff.combatAdvantageDiceAfter
+      ) {
+        episode.combatAdvantageDice = eff.combatAdvantageDiceBefore === null ? undefined : eff.combatAdvantageDiceBefore;
+      }
+      if (
+        eff.playerAttributeKey &&
+        eff.playerAttributeCurrentBefore !== undefined &&
+        eff.playerAttributeCurrentAfter !== undefined
+      ) {
+        const livePlayer = await this.store.getPlayer(campaignId);
+        if (livePlayer.system === 'hero_world_yze') {
+          let playerReverted = false;
+          const attr = livePlayer.attributes[eff.playerAttributeKey];
+          if (attr && attr.current === eff.playerAttributeCurrentAfter) {
+            attr.current = eff.playerAttributeCurrentBefore;
+            playerReverted = true;
+          }
+          if (
+            eff.playerStressBefore !== undefined &&
+            eff.playerStressAfter !== undefined &&
+            livePlayer.stress === eff.playerStressAfter
+          ) {
+            livePlayer.stress = eff.playerStressBefore;
+            playerReverted = true;
+          }
+          if (playerReverted) {
+            await this.store.savePlayer(campaignId, livePlayer);
+          }
+        }
+      }
+      await this.store.writeRecord(campaignId, 'turn_effects', removed.id, null);
+    }
+
+    if (worldStateDirty) {
+      await this.store.saveWorldState(campaignId, worldState);
+    }
+
     const tail = trimmed.at(-1);
     episode.pendingRollRequest = tail?.role === 'roll_request' ? (tail.rollRequest ?? null) : null;
     episode.openingGenerated = trimmed.some((t) => t.role === 'narrator');
@@ -1884,22 +2801,31 @@ export class AgentOrchestrator {
 
     const currentTimeline = await this.store.getTimeline(campaignId);
     const lastClockEntry = [...trimmed].reverse().find((t) => Boolean(t.inWorldClock));
+    const liveWorldLocName = worldState.activeLocationId
+      ? (await this.store.getLocation(campaignId, worldState.activeLocationId))?.name
+      : undefined;
+    const fallbackLocName =
+      locationHadManualOverride || locationReverted
+        ? (liveWorldLocName || currentTimeline.currentLocationName)
+        : (lastClockEntry?.locationName || liveWorldLocName || currentTimeline.currentLocationName);
     const synced = syncTimelineFromString(
       currentTimeline,
       lastClockEntry?.inWorldClock || episode.timeframe.startTime,
-      lastClockEntry?.locationName || currentTimeline.currentLocationName
+      fallbackLocName
     );
     synced.lastTimeDeltaMinutes = 0;
     synced.lastTimeReason = reasonLabel;
     synced.clockProvisional = false;
+    synced.clockRevision = (currentTimeline.clockRevision ?? 0) + 1;
     const savedTimeline = await this.store.saveTimeline(campaignId, synced);
     const { events: _events, ...timeline } = savedTimeline;
-    return { episode, timeline };
+    return { episode, timeline, preservedManualNotes };
   }
 
   async undoLastTurn(
     campaignId: string,
-    mode: 'turn' | 'narrator_only' = 'turn'
+    mode: 'turn' | 'narrator_only' = 'turn',
+    expected?: EpisodeVersion
   ): Promise<{
     transcript: TranscriptEntry[];
     episode: Episode;
@@ -1907,13 +2833,19 @@ export class AgentOrchestrator {
     removedPlayerMessage: string;
   }> {
     if (!inside(this.store.campaignDir(campaignId))) {
-      return this.store.transact(campaignId, () => this.undoLastTurn(campaignId, mode));
+      return this.store.transact(campaignId, () => this.undoLastTurn(campaignId, mode, expected));
+    }
+    if (expected) {
+      await assertEpisodeVersion(this.store, campaignId, expected);
     }
     const meta = await this.store.getCampaignMeta(campaignId);
     const { activeSeasonId: s, activeArcId: a, activeEpisodeId: e } = meta;
     if (!s || !a || !e) throw new Error('Nenhum episódio ativo.');
     const episode = await this.store.getEpisode(campaignId, s, a, e);
     if (episode.status !== 'active') throw new Error('Não é possível desfazer turnos de um episódio concluído.');
+    if (episode.stagedRoll) {
+      throw new CampaignBusy('Confirme ou descarte a rolagem pendente no Dice Roller antes de desfazer o turno.');
+    }
 
     const transcript = await this.store.getTranscript(campaignId, s, a, e);
     const cpKey = [s, a, e].join('--');
@@ -1953,7 +2885,16 @@ export class AgentOrchestrator {
     }
 
     const trimmed = transcript.slice(0, cut);
-    const restored = await this.restoreAfterTranscriptTrim(campaignId, s, a, e, trimmed, 'Turno apagado pelo jogador');
+    const removed = transcript.slice(cut);
+    const restored = await this.restoreAfterTranscriptTrim(
+      campaignId,
+      s,
+      a,
+      e,
+      trimmed,
+      removed,
+      'Turno apagado pelo jogador'
+    );
     return {
       transcript: trimmed,
       episode: restored.episode,
@@ -1965,7 +2906,8 @@ export class AgentOrchestrator {
   async regenerateLastNarratorReply(
     campaignId: string,
     onToken: (chunk: string) => void,
-    redoInstruction?: string
+    redoInstruction?: string,
+    expected?: EpisodeVersion
   ): Promise<{
     entry: TranscriptEntry;
     rollRequest: RollRequest | null;
@@ -1975,14 +2917,20 @@ export class AgentOrchestrator {
   }> {
     if (!inside(this.store.campaignDir(campaignId))) {
       return this.store.transact(campaignId, () =>
-        this.regenerateLastNarratorReply(campaignId, onToken, redoInstruction)
+        this.regenerateLastNarratorReply(campaignId, onToken, redoInstruction, expected)
       );
+    }
+    if (expected) {
+      await assertEpisodeVersion(this.store, campaignId, expected);
     }
     const meta = await this.store.getCampaignMeta(campaignId);
     const { activeSeasonId: s, activeArcId: a, activeEpisodeId: e } = meta;
     if (!s || !a || !e) throw new Error('Nenhum episódio ativo.');
     const episode = await this.store.getEpisode(campaignId, s, a, e);
     if (episode.status !== 'active') throw new Error('Não é possível refazer respostas de um episódio concluído.');
+    if (episode.stagedRoll) {
+      throw new CampaignBusy('Confirme ou descarte a rolagem pendente no Dice Roller antes de refazer a resposta.');
+    }
 
     const transcript = await this.store.getTranscript(campaignId, s, a, e);
     const cpKey = [s, a, e].join('--');
@@ -2000,7 +2948,17 @@ export class AgentOrchestrator {
     cut -= 1;
 
     const trimmed = transcript.slice(0, cut);
-    await this.restoreAfterTranscriptTrim(campaignId, s, a, e, trimmed, 'Regenerando resposta do Narrator');
+    const removed = transcript.slice(cut);
+    const restored = await this.restoreAfterTranscriptTrim(
+      campaignId,
+      s,
+      a,
+      e,
+      trimmed,
+      removed,
+      'Regenerando resposta do Narrator',
+      true
+    );
 
     const triggerEntry = [...trimmed]
       .reverse()
@@ -2012,7 +2970,7 @@ export class AgentOrchestrator {
     if (!triggerEntry) {
       const opened = await this.startEpisodeWithNarrator(
         campaignId,
-        { redoInstruction },
+        { redoInstruction, preservedCombatNotes: restored.preservedManualNotes },
         onToken
       );
       entry = opened.entry;
@@ -2031,7 +2989,8 @@ export class AgentOrchestrator {
         triggerEntry.content,
         triggerEntry.role === 'roll_result' ? (triggerEntry.rollResult ?? null) : null,
         onToken,
-        redoInstruction
+        redoInstruction,
+        restored.preservedManualNotes
       );
       entry = reply.entry;
       rollRequest = reply.rollRequest;
@@ -2127,19 +3086,36 @@ export class AgentOrchestrator {
         .map((t) => `[${t.role.toUpperCase()}] ${t.content}`)
         .join('\n');
 
-      const latestPlayer = await this.store.getPlayer(campaignId);
+      // Always refresh player, characters, and locations from the live transaction state before EVERY batch
+      // so Batch 2+ sees entities created/updated by Batch 1 (prevents duplicate location/NPC files!).
+      const [latestPlayer, liveChars, liveLocs] = await Promise.all([
+        this.store.getPlayer(campaignId),
+        this.store.listCharacters(campaignId),
+        this.store.listLocations(campaignId),
+      ]);
       const userPrompt = [
         `Episódio: ${episode.title} (${episode.timeframe.startTime} → ${episode.timeframe.endLimit})`,
         `Data atual canônica: ${activeDayLabel}`,
         `Condições atuais do protagonista (${latestPlayer.name}) — remova via removeConditions as passageiras/antigas que já passaram: ${latestPlayer.conditions.length > 0 ? latestPlayer.conditions.join(' | ') : 'Nenhuma'}`,
         `Inventário atual do protagonista: ${latestPlayer.inventory.length > 0 ? latestPlayer.inventory.join(' | ') : 'Vazio'}`,
-        `Personagens existentes em disco: ${snapshot.characters.map((c) => `${c.id} (${c.name} | status=${c.status}/${c.subStatus ?? 'available'})`).join(', ') || 'Nenhum'}`,
-        `Locais existentes em disco (com sub-locais/salas): ${snapshot.locations
+        `Personagens existentes em disco: ${liveChars.map((c) => `${c.id} (${c.name} | status=${c.status}/${c.subStatus ?? 'available'})`).join(', ') || 'Nenhum'}`,
+        `Locais existentes em disco (CONFIRA estado e objetos antes de editar — NÃO duplique e use removeNotableObjects para limpar itens removidos/resolvidos!):\n${liveLocs
           .map((l) => {
-            const subs = (l.subLocations ?? []).map((s) => `${s.id}="${s.name}"`).join(', ');
-            return subs ? `${l.id} (${l.name} | salas: [${subs}])` : `${l.id} (${l.name})`;
+            const subs = (l.subLocations ?? [])
+              .map((s) => {
+                const statePart = s.currentState ? ` | agora="${s.currentState.slice(0, 140)}"` : '';
+                const objPart =
+                  s.notableObjects.length > 0
+                    ? ` | objetos=[${s.notableObjects.map((o) => `"${o}"`).join(', ')}]`
+                    : '';
+                return `  • ${s.id} ("${s.name}" | status=${s.status}${statePart}${objPart})`;
+              })
+              .join('\n');
+            return subs
+              ? `- ${l.id} (${l.name} | status=${l.status} | estado="${(l.currentState || '').slice(0, 160)}"):\n${subs}`
+              : `- ${l.id} (${l.name} | status=${l.status} | estado="${(l.currentState || '').slice(0, 160)}")`;
           })
-          .join(' || ') || 'Nenhum'}`,
+          .join('\n') || 'Nenhum'}`,
         prior ? `Resumo consolidado até o último checkpoint. Preserve no resumo, sem repetir efeitos anteriores.\n${prior}` : '',
         'Aplique mudanças somente às entradas novas abaixo. Devolva o resumo acumulado.',
 
@@ -2153,14 +3129,20 @@ export class AgentOrchestrator {
           { role: 'user', content: userPrompt },
         ],
         ScmUpdateOutputSchema,
-        () => buildMockScmOutput(snapshot, episode, batch)
+        () => buildMockScmOutput({ ...snapshot, characters: liveChars, locations: liveLocs }, episode, batch)
       );
 
       if (prior && settings.agents.scm.provider === 'mock') output.summaryMarkdown = prior + '\n' + output.summaryMarkdown;
-      const rosterChars = await this.store.listCharacters(campaignId);
+      const batchAliasChars = [
+        ...liveChars,
+        ...output.characterUpserts.map((c) => ({
+          id: matchExistingCharacter(liveChars, c.id, c.name)?.id ?? slugifyId(c.id || c.name, 'npc'),
+          name: c.name,
+        })),
+      ];
       const canonicalRelId = (rawId: string) => {
         if (rawId === 'player') return 'player';
-        const matched = matchExistingCharacter(rosterChars, rawId);
+        const matched = matchExistingCharacter(batchAliasChars, rawId);
         return matched?.id ?? slugifyId(rawId, 'npc');
       };
       const normalizedRelUpserts = output.relationUpserts.map((r) => ({
@@ -2168,16 +3150,19 @@ export class AgentOrchestrator {
         fromId: canonicalRelId(r.fromId),
         toId: canonicalRelId(r.toId),
       }));
+      // Enforce episode relation caps step-by-step inside applyScmUpdates against the LIVE clamped values,
+      // updating relationTotals with each step's exact effective delta (so floor/ceiling clamps never leak budget!).
       output = {
         ...output,
-        relationUpserts: clampScmRelationUpsertsForEpisode(normalizedRelUpserts, relationTotals),
+        relationUpserts: normalizedRelUpserts,
       };
       const changes = await this.store.applyScmUpdates(
         campaignId,
         activeSeasonId,
         activeArcId,
         activeEpisodeId,
-        output
+        output,
+        relationTotals
       );
 
       for (const touchedId of changes.touchedMemoryCharIds) {
@@ -2195,6 +3180,8 @@ export class AgentOrchestrator {
     }
 
     await this.store.writeRecord(campaignId, 'checkpoints', key, { offset, digest: digest(offset), output, relationTotals });
+    // Clear any superseded provisional rolling summary now that an official SCM checkpoint covers these entries
+    await this.store.writeRecord(campaignId, 'rolling_summaries', key, null);
     return { output, stats };
   }
 
@@ -2233,8 +3220,8 @@ export class AgentOrchestrator {
 
     const systemPrompt = [
       `Você é o SCM compactando o Diário Diário do Protagonista (${player.name}) na virada de dia.`,
-      `Resuma todas as memórias diretas do ${prevLabel} abaixo em UM único parágrafo denso e factual em pt-BR (2 a 4 frases).`,
-      `- Preserve fatos marcantes, decisões, vínculos, descobertas e promessas feitas naquele dia.`,
+      `Resuma todas as memórias diretas do ${prevLabel} abaixo em UM único parágrafo CURTO, denso e factual em pt-BR (2 a 4 frases curtas, entre 300 e 750 caracteres no total — PROIBIDO gerar um textão gigante ligado por dezenas de vírgulas!).`,
+      `- Priorize apenas os grandes marcos do dia (decisões-chave, descobertas principais, viradas de relação e promessas importantes) — descarte micro-detalhes rotineiros.`,
       `- PROIBIDO usar termos de tempo relativo ("ontem", "hoje", "amanhã", "na véspera").`,
       `Responda APENAS JSON válido: { "summary": string }`,
     ].join('\n');
@@ -2418,6 +3405,89 @@ export class AgentOrchestrator {
         });
       }
     }
+  }
+
+  // =============================================
+  // 5A. Episode Surgical Context Generator (EpXContext — context.md <= 6800 chars for Narrator LLM)
+  // =============================================
+  async generateEpisodeContextSummary(
+    campaignId: string,
+    seasonId: string,
+    arcId: string,
+    episodeId: string
+  ): Promise<string> {
+    if (!inside(this.store.campaignDir(campaignId))) {
+      return this.store.transact(campaignId, () =>
+        this.generateEpisodeContextSummary(campaignId, seasonId, arcId, episodeId)
+      );
+    }
+    const [settings, episode, fullSummary] = await Promise.all([
+      this.store.getSettings(),
+      this.store.getEpisode(campaignId, seasonId, arcId, episodeId),
+      this.store.getEpisodeSummary(campaignId, seasonId, arcId, episodeId),
+    ]);
+    const trimmed = fullSummary.trim();
+    if (!trimmed) {
+      throw new Error('Nenhum summary.md encontrado para gerar o EpContext deste episódio.');
+    }
+
+    const EpContextSchema = z.object({ contextMarkdown: z.string().min(1) });
+    const buildFallback = () => ({
+      contextMarkdown: trimmed.length <= 6500 ? trimmed : `${trimmed.slice(0, 6450).trim()}…`,
+    });
+
+    const systemPrompt = [
+      `Você é o SCM gerando o **Ep${episode.number}Context** — um resumo cirúrgico e enxuto de um episódio já concluído para ser injetado diretamente no contexto da LLM Narrator nos episódios seguintes.`,
+      `Regras obrigatórias:`,
+      `- Comprimento alvo: entre **3.000 e 5.800 caracteres** (MÁXIMO ABSOLUTO: 6.500 caracteres) — deve caber 100% inteiro no Context Pack sem sofrer cortes!`,
+      `- Comece com o título e data canônica do episódio (ex.: "## DD/MM/AAAA · Dia X — Título").`,
+      `- PRESERVE 100% do que importa para continuidade narrativa: decisões-chave, descobertas, nomes próprios, pistas, locais visitados, itens importantes, ferimentos/limites, promessas/compromissos, viradas de relação e ganchos em aberto.`,
+      `- CORTE micro-detalhes irrelevantes (roupas triviais, segundos de câmera, gestos banais) e ELIMINE completamente frases repetitivas de preenchimento como "ficou sem confirmação", "permanece sem confirmação" ou "segue incerto" ao fim dos parágrafos.`,
+      `- Tom factual, objetivo e não-gráfico (sem reproduzir descrições explícitas; registre fatos íntimos ou violentos de forma discreta e clara).`,
+      `- PROIBIDO usar palavras de tempo relativo ("ontem", "hoje", "amanhã", "na véspera") e PROIBIDO inventar fatos fora do summary original.`,
+      `Responda APENAS JSON válido em pt-BR: { "contextMarkdown": string }`,
+    ].join('\n');
+
+    const userPrompt = [
+      `Episódio ${episode.number}: ${episode.title} (${episode.timeframe.startTime} → ${episode.timeframe.endLimit})`,
+      `Summary completo em disco (condense mantendo apenas o essencial dentro de 3.000–5.800 chars):`,
+      trimmed,
+    ].join('\n\n');
+
+    let contextMd = '';
+    try {
+      const res = await completeStructuredJson(
+        settings.agents.scm,
+        [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+        EpContextSchema,
+        buildFallback
+      );
+      contextMd = res.contextMarkdown.trim();
+      if (contextMd.length > 6800 && settings.agents.scm.provider !== 'mock') {
+        const tighten = await completeStructuredJson(
+          settings.agents.scm,
+          [
+            {
+              role: 'system',
+              content:
+                'Compacte o EpContext abaixo para FICAR ABAIXO DE 5.800 CARACTERES mantendo todos os nomes próprios, pistas, decisões, consequências e viradas de relação. Responda APENAS JSON: { "contextMarkdown": string }',
+            },
+            { role: 'user', content: contextMd },
+          ],
+          EpContextSchema,
+          () => ({ contextMarkdown: `${contextMd.slice(0, 6500).trim()}…` })
+        );
+        contextMd = tighten.contextMarkdown.trim();
+      }
+    } catch {
+      contextMd = buildFallback().contextMarkdown;
+    }
+
+    await this.store.saveEpisodeContext(campaignId, seasonId, arcId, episodeId, contextMd);
+    return contextMd;
   }
 
   // =============================================
@@ -2801,6 +3871,9 @@ export class AgentOrchestrator {
     );
 
     const scope = opts?.scope ?? 'pending_completed';
+    if (scope === 'episode' && (!opts?.seasonId || !opts?.arcId || !opts?.episodeId)) {
+      throw new Error('Para avaliar XP no escopo "episode", informe seasonId, arcId e episodeId completos.');
+    }
     const targets: Array<{ seasonId: string; arcId: string; episode: Episode; completedMilestones: number }> = [];
 
     for (const sEntry of snapshot.seasons) {
@@ -2810,7 +3883,12 @@ export class AgentOrchestrator {
         const completedMilestones = aEntry.arc.milestones.filter((m) => m.completed).length;
         for (const ep of aEntry.episodes) {
           if (opts?.episodeId && ep.id !== opts.episodeId) continue;
-          if (scope !== 'episode' && ep.status !== 'completed') continue;
+          if (ep.status !== 'completed') {
+            if (scope === 'episode') {
+              throw new Error('Só é possível avaliar XP de um episódio depois que ele estiver concluído.');
+            }
+            continue;
+          }
           const key = `${sEntry.season.id}::${aEntry.arc.id}::${ep.id}`;
           if (awardedEpisodeKeys.has(key)) continue;
           targets.push({ seasonId: sEntry.season.id, arcId: aEntry.arc.id, episode: ep, completedMilestones });
@@ -2895,10 +3973,23 @@ export class AgentOrchestrator {
     if (current.stagedRoll) throw new Error('Confirme ou descarte a rolagem antes de encerrar.');
     // 1. SCM
     const scmRes = await this.runScm(campaignId);
+    // 1B. Generate surgical EpXContext (context.md <= 6500 chars) from full summary.md for Narrator LLM
+    let epContextNote = '';
+    try {
+      const epCtx = await this.generateEpisodeContextSummary(
+        campaignId,
+        activeSeasonId,
+        activeArcId,
+        activeEpisodeId
+      );
+      epContextNote = ` | Ep${current.number}Context salvo (${epCtx.length} chars)`;
+    } catch {
+      // Never block episode closure if context condensation fails; summary.md fallback still works
+    }
     steps.push({
       agent: 'scm',
       status: 'ok',
-      summary: `Resumo salvo em summary.md | Atualizados: ${scmRes.stats.updatedCharacters} NPCs, ${scmRes.stats.updatedLocations} locais, ${scmRes.stats.updatedRelations} relações.`,
+      summary: `Resumo salvo em summary.md${epContextNote} | Atualizados: ${scmRes.stats.updatedCharacters} NPCs, ${scmRes.stats.updatedLocations} locais, ${scmRes.stats.updatedRelations} relações.`,
       details: scmRes.output,
     });
 
@@ -2911,11 +4002,18 @@ export class AgentOrchestrator {
       details: keeperRes,
     });
 
-    // Mark current episode completed
+    // Mark current episode completed (and clear temporary 3rd-level emergency notes + bump clockRevision to fence off any delayed Timekeeper batch)
     const finishedEpisode = await this.store.getEpisode(campaignId, activeSeasonId, activeArcId, activeEpisodeId);
     finishedEpisode.status = 'completed';
     finishedEpisode.pendingRollRequest = null;
+    finishedEpisode.emergencyNotes = '';
     await this.store.saveEpisode(campaignId, finishedEpisode);
+    const tlAfterClose = await this.store.getTimeline(campaignId);
+    await this.store.saveTimeline(campaignId, {
+      ...tlAfterClose,
+      clockProvisional: false,
+      clockRevision: (tlAfterClose.clockRevision ?? 0) + 1,
+    });
 
     // 2B. Automatic Episode XP Award (tag-based progressionMode: yze_questions vs dnd_xp)
     try {
@@ -2985,17 +4083,40 @@ export class AgentOrchestrator {
             .join('\n\n')
         : '';
 
+    const isLastArcInSeason = arcIndex === seasonEntry.arcs.length - 1;
     const arcGuaranteedBefore = seasonEntry.season.plotSeeds.filter(
-      (s) => s.priority === 'must_happen' && currentArcEntry.arc.linkedSeedIds.includes(s.id)
+      (s) => s.priority === 'must_happen' && (isLastArcInSeason || currentArcEntry.arc.linkedSeedIds.includes(s.id))
     );
-    const pendingGuaranteedBefore = arcGuaranteedBefore.filter((s) => s.status !== 'resolved');
+    const pendingGuaranteedBefore = arcGuaranteedBefore.filter(
+      (s) => s.status !== 'resolved' && s.status !== 'discarded'
+    );
+
+    const nextPlannedArc = arcIndex + 1 < seasonEntry.arcs.length ? seasonEntry.arcs[arcIndex + 1].arc : null;
+    const gmdCastSummary = updatedSnapshot.characters
+      .slice(0, 40)
+      .map((c) => {
+        const sub = c.subStatus && c.subStatus !== 'available' ? `/${c.subStatus}` : '';
+        const note = c.subStatusNote?.trim() ? ` · nota="${c.subStatusNote.trim().slice(0, 80)}"` : '';
+        const locPart = c.currentLocationId ? ` · local=${c.currentLocationId}` : '';
+        return `${c.id} (${c.name} | status=${c.status}${sub}${locPart}${note})`;
+      })
+      .join(', ');
 
     const gmdPrompt = [
       `Season ${seasonEntry.season.number}: ${seasonEntry.season.title}`,
       `End Goal da Season: ${seasonEntry.season.endGoal}`,
       `Condição de conclusão: ${seasonEntry.season.endCondition}. No último arco, advanceToNextArc encerra a temporada somente se a condição foi satisfeita.`,
+      seasonEntry.season.directorNotes?.trim()
+        ? `Notas Privadas Acumuladas da Season (GMD): ${seasonEntry.season.directorNotes.trim()}`
+        : '',
       `Plot Seeds da Season: ${JSON.stringify(seasonEntry.season.plotSeeds)}`,
       `Arco Atual (${currentArcEntry.arc.number}/${seasonEntry.arcs.length}): ${currentArcEntry.arc.title} — Objetivo: ${currentArcEntry.arc.objective}`,
+      currentArcEntry.arc.directorNotes?.trim()
+        ? `Notas Privadas Acumuladas do Arco Atual (GMD): ${currentArcEntry.arc.directorNotes.trim()}`
+        : '',
+      nextPlannedArc
+        ? `Próximo Arco Planejado (${nextPlannedArc.number}/${seasonEntry.arcs.length}): ${nextPlannedArc.title} — Objetivo: ${nextPlannedArc.objective}`
+        : `Este é o ÚLTIMO arco planejado da Season.`,
       arcGuaranteedBefore.length > 0
         ? `🔒 BLOCKER DE EVENTOS GARANTIDOS DO ARCO ATUAL (100% OBRIGATÓRIOS para avançar de arco — pendentes agora: ${pendingGuaranteedBefore.length}/${arcGuaranteedBefore.length}):\n${arcGuaranteedBefore
             .map((s) => `- [${s.status.toUpperCase()}] id="${s.id}" · ${s.title}${s.description ? ` — ${s.description}` : ''}`)
@@ -3014,7 +4135,7 @@ export class AgentOrchestrator {
           return `${l.id} (${l.name} | ${l.scope}/${l.category} | status=${l.status}${l.controlledBy ? ` | controle=${l.controlledBy}` : ''}${subPart}${!subPart && l.features.length ? ` | features=${l.features.slice(0, 3).join('; ')}` : ''}${l.secrets.length ? ` | segredos_GMD=${l.secrets.join('; ')}` : ''})`;
         })
         .join(' || ')}`,
-      `NPCs disponíveis: ${updatedSnapshot.characters.map((c) => `${c.id} (${c.name})`).join(', ')}`,
+      `NPCs disponíveis (com status, subStatus e local atual — respeite quem está ferido, em missão, treinando ou morto!): ${gmdCastSummary}`,
       playerDirectionNote ? `Direcionamento extra do jogador: ${playerDirectionNote}` : '',
     ]
       .filter(Boolean)
@@ -3080,7 +4201,12 @@ export class AgentOrchestrator {
       completedArcMilestones,
       totalArcMilestones,
       minMilestonesToAdvance,
-    } = evaluateArcAdvancementGate(currentArc, seasonForGate.plotSeeds, gmdNext.advanceToNextArc);
+    } = evaluateArcAdvancementGate(
+      currentArc,
+      seasonForGate.plotSeeds,
+      gmdNext.advanceToNextArc,
+      isLastArcInSeason
+    );
     let carriedOverCount = 0;
 
     if (shouldAdvanceArc && arcIndex === seasonEntry.arcs.length - 1) {
@@ -3224,6 +4350,29 @@ export class AgentOrchestrator {
     const nextEpNum = Math.max(0, ...existingEpisodes.map(ep => ep.number)) + 1;
     const nextEpisodeId = `ep_${String(nextEpNum).padStart(2, '0')}`;
 
+    // If the arc advancement gate held back a GMD transition request, align the saved briefing & focus beats
+    // with the CURRENT arc's pending objective/milestones so we never keep Arc N active with an Arc N+1 briefing!
+    let finalNextBriefing = gmdNext.nextEpisode.briefing;
+    let finalNextOpening = gmdNext.nextEpisode.openingScene;
+    let finalNextFocusBeats = [...gmdNext.nextEpisode.focusBeats];
+    let finalNextDirectorNotes = gmdNext.nextEpisode.directorSecretNotes;
+    if (heldBackByGuaranteed || heldBackByThreshold) {
+      const pendingMilestonesList = currentArc.milestones
+        .filter((m) => !m.completed)
+        .map((m) => m.title);
+      const pendingGoalSummary = heldBackByGuaranteed
+        ? `Evento(s) pendente(s) deste arco antes de avançar: ${pendingGuaranteedSeeds.map((s) => s.title).join('; ')}.`
+        : `Marcos ainda em aberto no Arco ${currentArc.number} (${currentArc.title}): ${pendingMilestonesList.slice(0, 3).join('; ') || currentArc.objective}.`;
+      finalNextBriefing = `Continuação direta no Arco ${currentArc.number} (${currentArc.title} — ${currentArc.objective}). ${gmdNext.nextEpisode.briefing}`;
+      finalNextOpening = `Continuação imediata da cena atual no Arco ${currentArc.number} (${currentArc.title}): ${gmdNext.nextEpisode.openingScene}`;
+      finalNextDirectorNotes = [gmdNext.nextEpisode.directorSecretNotes, pendingGoalSummary]
+        .filter(Boolean)
+        .join(' | ');
+      if (pendingMilestonesList.length > 0 && !finalNextFocusBeats.some((b) => b.includes(pendingMilestonesList[0]))) {
+        finalNextFocusBeats = [`Avançar no objetivo do Arco ${currentArc.number}: ${pendingMilestonesList[0]}`, ...finalNextFocusBeats].slice(0, 5);
+      }
+    }
+
     const nextEpisode: Episode = {
       id: nextEpisodeId,
       seasonId: activeSeasonId,
@@ -3231,11 +4380,11 @@ export class AgentOrchestrator {
       number: nextEpNum,
       title: gmdNext.nextEpisode.title,
       centralTheme: gmdNext.nextEpisode.centralTheme,
-      briefing: gmdNext.nextEpisode.briefing,
-      directorSecretNotes: gmdNext.nextEpisode.directorSecretNotes,
-      openingScene: gmdNext.nextEpisode.openingScene,
+      briefing: finalNextBriefing,
+      directorSecretNotes: finalNextDirectorNotes,
+      openingScene: finalNextOpening,
       openingGenerated: false,
-      focusBeats: gmdNext.nextEpisode.focusBeats,
+      focusBeats: finalNextFocusBeats,
       timeframe: gmdNext.nextEpisode.timeframe,
       featuredCharacterIds:
         gmdNext.nextEpisode.featuredCharacterIds.length > 0
@@ -3249,6 +4398,7 @@ export class AgentOrchestrator {
           ? slugifyId(gmdNext.nextEpisode.featuredLocationId, 'loc')
           : updatedSnapshot.worldState.activeLocationId,
       sceneMode: 'normal',
+      emergencyNotes: '',
       status: 'active',
       pendingRollRequest: null,
       createdAt: now,

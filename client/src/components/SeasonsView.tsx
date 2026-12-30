@@ -4,10 +4,14 @@ import {
   CheckCircle2,
   Clock,
   Compass,
+  Cpu,
   FileText,
   Layers,
+  Loader2,
   Play,
   Plus,
+  RefreshCw,
+  Save,
   Sparkles,
   Target,
   Trash2,
@@ -39,8 +43,19 @@ export function SeasonsView({ snapshot, onRefresh, onJumpToPlay }: SeasonsViewPr
   const [newSeedDesc, setNewSeedDesc] = useState('');
   const [newSeedPriority, setNewSeedPriority] = useState<'must_happen' | 'may_happen'>('must_happen');
 
-  // Episode summary & full transcript drawers
+  // Episode summary, EpXContext & full transcript drawers
   const [summaryModal, setSummaryModal] = useState<{ title: string; content: string } | null>(null);
+  const [contextModal, setContextModal] = useState<{
+    seasonId: string;
+    arcId: string;
+    episodeId: string;
+    epNumber: number;
+    title: string;
+    content: string;
+    editing: boolean;
+    draft: string;
+  } | null>(null);
+  const [contextBusy, setContextBusy] = useState(false);
   const [transcriptModal, setTranscriptModal] = useState<{ title: string; entries: TranscriptEntry[] } | null>(null);
 
   async function handlePlanSeason(e: React.FormEvent) {
@@ -78,6 +93,20 @@ export function SeasonsView({ snapshot, onRefresh, onJumpToPlay }: SeasonsViewPr
     await onRefresh();
   }
 
+  async function handleUpdateSeedStatus(
+    seasonId: string,
+    seedId: string,
+    status: 'pending' | 'resolved' | 'discarded'
+  ) {
+    try {
+      setError(null);
+      await api.updatePlotSeed(snapshot.meta.id, seasonId, seedId, { status });
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao atualizar Plot Seed.');
+    }
+  }
+
   async function handleActivateEpisode(seasonId: string, arcId: string, episodeId: string) {
     try {
       await api.setActiveEpisode(snapshot.meta.id, seasonId, arcId, episodeId);
@@ -94,6 +123,69 @@ export function SeasonsView({ snapshot, onRefresh, onJumpToPlay }: SeasonsViewPr
       title,
       content: summary || 'Nenhum summary.md gerado pelo SCM para este episódio ainda.',
     });
+  }
+
+  async function handleOpenEpisodeContext(
+    seasonId: string,
+    arcId: string,
+    episodeId: string,
+    epNumber: number,
+    title: string
+  ) {
+    try {
+      const { context } = await api.getEpisodeContext(snapshot.meta.id, seasonId, arcId, episodeId);
+      setContextModal({
+        seasonId,
+        arcId,
+        episodeId,
+        epNumber,
+        title,
+        content: context,
+        editing: false,
+        draft: context,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao carregar EpContext do episódio.');
+    }
+  }
+
+  async function handleGenerateEpisodeContext() {
+    if (!contextModal) return;
+    setContextBusy(true);
+    setError(null);
+    try {
+      const { context } = await api.generateEpisodeContext(
+        snapshot.meta.id,
+        contextModal.seasonId,
+        contextModal.arcId,
+        contextModal.episodeId
+      );
+      setContextModal((prev) => (prev ? { ...prev, content: context, draft: context, editing: false } : null));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao gerar EpContext a partir do summary.md.');
+    } finally {
+      setContextBusy(false);
+    }
+  }
+
+  async function handleSaveEpisodeContext() {
+    if (!contextModal) return;
+    setContextBusy(true);
+    setError(null);
+    try {
+      const { context } = await api.saveEpisodeContext(
+        snapshot.meta.id,
+        contextModal.seasonId,
+        contextModal.arcId,
+        contextModal.episodeId,
+        contextModal.draft
+      );
+      setContextModal((prev) => (prev ? { ...prev, content: context, draft: context, editing: false } : null));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao salvar EpContext.');
+    } finally {
+      setContextBusy(false);
+    }
   }
 
   async function handleOpenTranscript(seasonId: string, arcId: string, episodeId: string, title: string) {
@@ -303,21 +395,59 @@ export function SeasonsView({ snapshot, onRefresh, onJumpToPlay }: SeasonsViewPr
                 {season.plotSeeds.length === 0 && (
                   <span className="text-xs text-slate-500">Nenhum seed registrado.</span>
                 )}
-                {season.plotSeeds.map((seed) => (
-                  <div
-                    key={seed.id}
-                    className={`rounded-lg border px-2.5 py-1.5 text-xs ${
-                      seed.priority === 'must_happen'
-                        ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
-                        : 'border-indigo-500/30 bg-indigo-500/10 text-indigo-200'
-                    }`}
-                  >
-                    <span className="font-semibold">{seed.title}</span>
-                    <span className="ml-2 text-[10px] opacity-75">
-                      ({seed.priority === 'must_happen' ? 'Obrigatório' : 'Possível'})
-                    </span>
-                  </div>
-                ))}
+                {season.plotSeeds.map((seed) => {
+                  const isResolved = seed.status === 'resolved';
+                  const isDiscarded = seed.status === 'discarded';
+                  return (
+                    <div
+                      key={seed.id}
+                      className={`inline-flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs ${
+                        isDiscarded
+                          ? 'border-slate-700 bg-slate-900/60 text-slate-400 line-through'
+                          : isResolved
+                            ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                            : seed.priority === 'must_happen'
+                              ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                              : 'border-indigo-500/30 bg-indigo-500/10 text-indigo-200'
+                      }`}
+                    >
+                      <span className="font-semibold">{seed.title}</span>
+                      <span className="text-[10px] opacity-75">
+                        ({seed.priority === 'must_happen' ? 'Obrigatório' : 'Possível'}
+                        {isResolved ? ' · Resolvido' : isDiscarded ? ' · Cancelado' : ''})
+                      </span>
+                      {!isResolved && !isDiscarded ? (
+                        <span className="ml-1 inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => void handleUpdateSeedStatus(season.id, seed.id, 'resolved')}
+                            title="Marcar Plot Seed como resolvido"
+                            className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-200 hover:bg-emerald-500/35"
+                          >
+                            Resolver
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleUpdateSeedStatus(season.id, seed.id, 'discarded')}
+                            title="Cancelar / descartar Plot Seed"
+                            className="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-200 hover:bg-rose-500/30"
+                          >
+                            Cancelar
+                          </button>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void handleUpdateSeedStatus(season.id, seed.id, 'pending')}
+                          title="Reabrir Plot Seed como pendente"
+                          className="ml-1 rounded bg-slate-700/60 px-1.5 py-0.5 text-[10px] text-slate-200 hover:bg-slate-600/80"
+                        >
+                          Reabrir
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
 
               {newSeedSeasonId === season.id && (
@@ -389,7 +519,10 @@ export function SeasonsView({ snapshot, onRefresh, onJumpToPlay }: SeasonsViewPr
                     const doneCount = arc.milestones.filter((m) => m.completed).length;
                     const minRequired = arc.milestones.length > 0 ? Math.ceil(arc.milestones.length / 2) : 0;
                     const linkedGuaranteed = season.plotSeeds.filter(
-                      (s) => s.priority === 'must_happen' && arc.linkedSeedIds.includes(s.id)
+                      (s) =>
+                        s.priority === 'must_happen' &&
+                        s.status !== 'discarded' &&
+                        arc.linkedSeedIds.includes(s.id)
                     );
                     const doneGuaranteed = linkedGuaranteed.filter((s) => s.status === 'resolved').length;
                     const guaranteedBlocked = doneGuaranteed < linkedGuaranteed.length;
@@ -516,6 +649,14 @@ export function SeasonsView({ snapshot, onRefresh, onJumpToPlay }: SeasonsViewPr
                               </button>
                               <button
                                 type="button"
+                                onClick={() => handleOpenEpisodeContext(season.id, arc.id, ep.id, ep.number, ep.title)}
+                                title={`Ver ou gerar Ep${ep.number}Context (resumo enxuto enviado à LLM Narrator)`}
+                                className="flex items-center gap-1 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-1 text-xs font-medium text-cyan-200 hover:bg-cyan-500/20"
+                              >
+                                <Cpu className="h-3.5 w-3.5" /> Ep{ep.number}Context
+                              </button>
+                              <button
+                                type="button"
                                 disabled={ep.status === 'completed'}
                                 onClick={() => handleActivateEpisode(season.id, arc.id, ep.id)}
                                 className="flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
@@ -552,6 +693,77 @@ export function SeasonsView({ snapshot, onRefresh, onJumpToPlay }: SeasonsViewPr
             <pre className="whitespace-pre-wrap rounded-xl border border-slate-800 bg-[#0b0f18] p-4 font-sans text-sm text-slate-200">
               {summaryModal.content}
             </pre>
+          </div>
+        </div>
+      )}
+
+      {/* EpXContext Modal (Surgical Context sent to Narrator LLM) */}
+      {contextModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="flex max-h-[85vh] w-full max-w-2xl flex-col rounded-2xl border border-cyan-500/40 bg-[#121725] p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="flex items-center gap-2 font-bold text-cyan-100">
+                  <Cpu className="h-4 w-4 text-cyan-400" />
+                  Ep{contextModal.epNumber}Context — {contextModal.title}
+                </h3>
+                <p className="mt-0.5 text-[11px] text-slate-400">
+                  Resumo cirúrgico gerado a partir do <code>summary.md</code> e enviado à LLM Narrator ({contextModal.editing ? contextModal.draft.length : contextModal.content.length} / 7.000 chars).
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={contextBusy}
+                  onClick={() => void handleGenerateEpisodeContext()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-40"
+                >
+                  {contextBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                  {contextModal.content ? 'Regerar do Summary' : 'Gerar do Summary'}
+                </button>
+                {!contextModal.editing ? (
+                  <button
+                    type="button"
+                    disabled={contextBusy}
+                    onClick={() => setContextModal((prev) => (prev ? { ...prev, editing: true, draft: prev.content } : null))}
+                    className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-700"
+                  >
+                    Editar
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={contextBusy}
+                    onClick={() => void handleSaveEpisodeContext()}
+                    className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+                  >
+                    <Save className="h-3.5 w-3.5" /> Salvar
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setContextModal(null)}
+                  className="rounded-lg bg-slate-800 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-700"
+                >
+                  Fechar
+                </button>
+              </div>
+            </div>
+            {contextModal.editing ? (
+              <textarea
+                rows={16}
+                maxLength={12000}
+                value={contextModal.draft}
+                onChange={(e) => setContextModal((prev) => (prev ? { ...prev, draft: e.target.value } : null))}
+                placeholder="Escreva ou ajuste o EpContext enviado à LLM..."
+                className="flex-1 resize-y rounded-xl border border-cyan-500/30 bg-[#0b0f18] p-4 font-sans text-sm text-slate-200 focus:border-cyan-400 focus:outline-none"
+              />
+            ) : (
+              <pre className="flex-1 overflow-y-auto whitespace-pre-wrap rounded-xl border border-slate-800 bg-[#0b0f18] p-4 font-sans text-sm text-slate-200 leading-relaxed">
+                {contextModal.content ||
+                  `Nenhum Ep${contextModal.epNumber}Context (context.md) gerado ainda. Clique em "Gerar do Summary" acima para criar a versão enxuta (<= 7.000 chars) para a LLM (enquanto não existe, a LLM usa o summary.md normalmente).`}
+              </pre>
+            )}
           </div>
         </div>
       )}

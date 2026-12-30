@@ -6,6 +6,7 @@ import type {
   YzeRollInput,
   YzeRollResult,
 } from '@rps/shared';
+import { formatCombatResolutionSummaryLine } from './combatEngine.js';
 
 export type RandomIntFn = (min: number, max: number) => number;
 
@@ -136,9 +137,9 @@ export function rollYze(
   const id = `roll_${crypto.randomUUID().slice(0, 8)}`;
   const timestamp = new Date().toISOString();
 
-  // Year Zero Engine rule: modifiers + ally help add/remove Skill dice first; if negative beyond skill dice, reduce base dice.
+  // Year Zero Engine rule: modifiers + ally help + tactical advantage add/remove Skill dice first; if negative beyond skill dice, reduce base dice.
   let baseCount = input.baseDice;
-  let skillCount = input.skillDice + input.modifier + (input.helpDice ?? 0);
+  let skillCount = input.skillDice + input.modifier + (input.helpDice ?? 0) + (input.advantageDiceUsed ?? 0);
   if (skillCount < 0) {
     baseCount = Math.max(0, baseCount + skillCount);
     skillCount = 0;
@@ -187,6 +188,12 @@ export function rollYze(
     pushed: false,
     canPush: hasRerollable,
     requestId: input.requestId,
+    ...(input.combatAction ? { combatAction: input.combatAction } : {}),
+    ...(input.targetId ? { targetId: input.targetId } : {}),
+    ...(input.targetName ? { targetName: input.targetName } : {}),
+    ...(input.areaAttack ? { areaAttack: true } : {}),
+    ...(input.triggerEnemyCounterAttack ? { triggerEnemyCounterAttack: true } : {}),
+    ...(input.advantageDiceUsed ? { advantageDiceUsed: input.advantageDiceUsed } : {}),
     timestamp,
   };
 }
@@ -263,5 +270,8 @@ export function formatRollResultText(result: LiteDnDRollResult | YzeRollResult):
       : result.successes === 1
         ? 'SUCESSO (1 sucesso)'
         : `SUCESSO EXTRAORDINÁRIO (${result.successes} sucessos / ${result.successes - 1} stunt(s))`;
-  return `🎲 [Year Zero Engine${pushTag}${heroicTag}] ${result.reason}: ${outcome}${stuntsText}${baneText}${stressPanicText}`;
+  const combatSummary = result.combatResolution
+    ? `\n${formatCombatResolutionSummaryLine(result.combatResolution)}`
+    : '';
+  return `🎲 [Year Zero Engine${pushTag}${heroicTag}] ${result.reason}: ${outcome}${stuntsText}${baneText}${stressPanicText}${combatSummary}`;
 }

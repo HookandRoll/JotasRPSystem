@@ -21,6 +21,7 @@ import {
   ArcSchema,
   EpisodeSchema,
   TranscriptEntrySchema,
+  clampAffinityByFear,
   clampAttachment,
   createDefaultPlayerSheet,
   createPlayerSheetFromRuleSystem,
@@ -50,7 +51,7 @@ import {
 import { decodeSettings, encodeSettings, hasUnprotectedKey } from './secrets.js';
 import { transaction, recover, inside, atomicWriteFile, readText, removeFile, appendLine, names, exists } from './campaignTransaction.js';
 import { matchExistingCharacter } from './characterMatcher.js';
-import { advanceTimelineClock, formatInWorldDate, applyKeeperTime, resolveScheduledEventTiming } from '../rules/timeEngine.js';
+import { advanceTimelineClock, anchorEpisodeTimeframe, formatInWorldDate, applyKeeperTime, resolveScheduledEventTiming } from '../rules/timeEngine.js';
 
 export function slugifyId(input: string, fallbackPrefix = 'item'): string {
   const normalized = input
@@ -833,11 +834,18 @@ export class FileMemoryStore {
     if (!inside(this.campaignDir(campaignId))) return this.transact(campaignId, () => this.saveRelations(campaignId, relations));
     const now = new Date().toISOString();
     const parsed = RelationsFileSchema.parse({
-      relations: relations.relations.map((r) => ({
-        ...r,
-        attachment: clampAttachment(r.attachment ?? 0, Boolean(r.isRomantic) || (r.attachment ?? 0) > 10),
-        isRomantic: Boolean(r.isRomantic) || (r.attachment ?? 0) > 10,
-      })),
+      relations: relations.relations.map((r) => {
+        const fear = clamp(r.fear ?? 0, 0, 10);
+        const baseAffinity = clamp(r.baseAffinity ?? r.affinity ?? 0, -10, 10);
+        return {
+          ...r,
+          fear,
+          baseAffinity,
+          affinity: clampAffinityByFear(baseAffinity, fear),
+          attachment: clampAttachment(r.attachment ?? 0, Boolean(r.isRomantic) || (r.attachment ?? 0) > 10),
+          isRomantic: Boolean(r.isRomantic) || (r.attachment ?? 0) > 10,
+        };
+      }),
       updatedAt: now,
     });
 
@@ -1019,10 +1027,22 @@ export class FileMemoryStore {
 
   async saveEpisode(campaignId: string, episode: Episode): Promise<Episode> {
     const parsed = EpisodeSchema.parse({ ...episode, updatedAt: new Date().toISOString() });
-    await atomicWriteFile(
-      path.join(this.episodeDir(campaignId, parsed.seasonId, parsed.arcId, parsed.id), 'episode.json'),
-      JSON.stringify(parsed, null, 2)
-    );
+    const epPath = path.join(this.episodeDir(campaignId, parsed.seasonId, parsed.arcId, parsed.id), 'episode.json');
+    if (parsed.status !== 'completed') {
+      const existingEp = (await exists(epPath)) ? await readJsonFile(epPath, EpisodeSchema) : null;
+      const timeframeChanged =
+        !existingEp ||
+        existingEp.timeframe.startTime !== parsed.timeframe.startTime ||
+        existingEp.timeframe.endLimit !== parsed.timeframe.endLimit;
+      if (timeframeChanged) {
+        const tlPath = path.join(this.worldDir(campaignId), 'timeline.json');
+        if (await exists(tlPath)) {
+          const tl = await this.getTimeline(campaignId);
+          parsed.timeframe = anchorEpisodeTimeframe(tl, parsed.timeframe);
+        }
+      }
+    }
+    await atomicWriteFile(epPath, JSON.stringify(parsed, null, 2));
     return parsed;
   }
 
@@ -1095,6 +1115,28 @@ export class FileMemoryStore {
     episodeId: string
   ): Promise<string> {
     const p = path.join(this.episodeDir(campaignId, seasonId, arcId, episodeId), 'summary.md');
+    if (!(await exists(p))) return '';
+    return readText(p);
+  }
+
+  async saveEpisodeContext(
+    campaignId: string,
+    seasonId: string,
+    arcId: string,
+    episodeId: string,
+    contextMarkdown: string
+  ): Promise<void> {
+    const p = path.join(this.episodeDir(campaignId, seasonId, arcId, episodeId), 'context.md');
+    await atomicWriteFile(p, contextMarkdown);
+  }
+
+  async getEpisodeContext(
+    campaignId: string,
+    seasonId: string,
+    arcId: string,
+    episodeId: string
+  ): Promise<string> {
+    const p = path.join(this.episodeDir(campaignId, seasonId, arcId, episodeId), 'context.md');
     if (!(await exists(p))) return '';
     return readText(p);
   }
@@ -1201,8 +1243,21 @@ export class FileMemoryStore {
     seasonId: string,
     arcId: string,
     episodeId: string,
-    scm: ScmUpdateOutput
-  ): Promise<{ updatedCharacters: number; updatedLocations: number; updatedRelations: number; touchedMemoryCharIds: string[] }> {
+    scm: ScmUpdateOutput,
+    episodeRelationTotals?: Record<
+      string,
+      { affinity: number; trust: number; tension: number; fear: number; respect: number; attachment: number }
+    >
+  ): Promise<{
+    updatedCharacters: number;
+    updatedLocations: number;
+    updatedRelations: number;
+    touchedMemoryCharIds: string[];
+    appliedRelationDeltas: Record<
+      string,
+      { affinity: number; trust: number; tension: number; fear: number; respect: number; attachment: number }
+    >;
+  }> {
     const now = new Date().toISOString();
     await this.saveEpisodeSummary(campaignId, seasonId, arcId, episodeId, scm.summaryMarkdown);
 
@@ -1228,7 +1283,145 @@ export class FileMemoryStore {
       return `${memoryDateTag} ${clean}`;
     };
 
-    // 1. Upsert characters (match against existing roster first to prevent duplicate stub NPCs)
+    // 1. Upsert locations FIRST so deduplicated/canonical location IDs are known before saving character currentLocationId!
+    // Keep exact persisted IDs strictly separate from explicit alias IDs and unambiguous name lookups so
+    // homonymous locations in different regions (e.g. "galpao" in Manhattan vs "galpao_brooklyn" in Brooklyn)
+    // can NEVER shadow each other!
+    const existingLocs = await this.listLocations(campaignId);
+    const explicitLocationIdAliasMap = new Map<string, string>();
+    const normLocName = (raw: string) =>
+      raw
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim();
+    const matchExistingLocation = (candId?: string, candName?: string, candRegionRaw?: string): LocationFile | undefined => {
+      const slugCand = candId ? slugifyId(candId, 'loc') : '';
+      if (slugCand) {
+        // Priority 1: Exact persisted ID ALWAYS wins over any alias!
+        const byId = existingLocs.find((loc) => loc.id === slugCand);
+        if (byId) return byId;
+        // Priority 2: Explicit non-existent ID alias resolved earlier in this batch
+        const mapped = explicitLocationIdAliasMap.get(slugCand);
+        if (mapped) {
+          const byAlias = existingLocs.find((loc) => loc.id === mapped);
+          if (byAlias) return byAlias;
+        }
+      }
+      // Priority 3: Exact normalized name ONLY when unambiguous (unique match) and region doesn't conflict
+      const normName = candName ? normLocName(candName) : '';
+      if (normName.length >= 4) {
+        const byExactName = existingLocs.filter((loc) => normLocName(loc.name) === normName);
+        if (byExactName.length === 1) {
+          const hit = byExactName[0];
+          const candRegion = candRegionRaw ? normLocName(candRegionRaw) : '';
+          const hitRegion = hit.region ? normLocName(hit.region) : '';
+          if (
+            !candRegion ||
+            !hitRegion ||
+            candRegion === hitRegion ||
+            candRegion.includes(hitRegion) ||
+            hitRegion.includes(candRegion)
+          ) {
+            return hit;
+          }
+        }
+      }
+      return undefined;
+    };
+    for (const l of scm.locationUpserts) {
+      const rawLocSlug = l.id ? slugifyId(l.id, 'loc') : '';
+      const matchedLoc = matchExistingLocation(l.id, l.name, l.region);
+      const safeId = matchedLoc?.id ?? slugifyId(l.id || l.name, 'loc');
+      // Only record explicit ID alias when l.id was deduplicated to a DIFFERENT canonical ID AND does not collide with any persisted location ID!
+      if (rawLocSlug && rawLocSlug !== safeId && !existingLocs.some((loc) => loc.id === rawLocSlug)) {
+        explicitLocationIdAliasMap.set(rawLocSlug, safeId);
+      }
+      const existing = matchedLoc ?? (await this.getLocation(campaignId, safeId));
+      const nextSubLocations = [...(existing?.subLocations ?? [])];
+      for (const subUp of l.subLocationUpserts ?? []) {
+        const subId = slugifyId(subUp.id || subUp.name, 'sub');
+        const subIdx = nextSubLocations.findIndex(
+          (s) => s.id === subId || s.name.trim().toLowerCase() === subUp.name.trim().toLowerCase()
+        );
+        const prevSub = subIdx >= 0 ? nextSubLocations[subIdx] : undefined;
+        const normKey = (s: string) => s.trim().toLowerCase().replace(/[.。;,\s]+$/g, '');
+        const remObj = new Set((subUp.removeNotableObjects ?? []).map(normKey));
+        const remOcc = new Set((subUp.removeTypicalOccupants ?? []).map(normKey));
+        const mergedSub = {
+          id: prevSub?.id ?? subId,
+          name: subUp.name || prevSub?.name || subId,
+          floorOrWing: subUp.floorOrWing ?? prevSub?.floorOrWing ?? '',
+          accessLevel: subUp.accessLevel ?? prevSub?.accessLevel ?? 'public',
+          status: subUp.status ?? prevSub?.status ?? 'intact',
+          description: subUp.description ?? prevSub?.description ?? '',
+          atmosphere: subUp.atmosphere ?? prevSub?.atmosphere ?? '',
+          currentState: subUp.currentState ?? prevSub?.currentState ?? '',
+          notableObjects: dedupeStrings([
+            ...(prevSub?.notableObjects ?? []).filter((o) => !remObj.has(normKey(o))),
+            ...(subUp.addNotableObjects ?? []),
+          ]),
+          typicalOccupants: dedupeStrings([
+            ...(prevSub?.typicalOccupants ?? []).filter((o) => !remOcc.has(normKey(o))),
+            ...(subUp.addTypicalOccupants ?? []),
+          ]),
+        };
+        if (subIdx >= 0) {
+          nextSubLocations[subIdx] = mergedSub;
+        } else {
+          nextSubLocations.push(mergedSub);
+        }
+      }
+      const merged: LocationFile = {
+        id: safeId,
+        name: existing?.name || l.name || safeId,
+        scope: l.scope ?? existing?.scope ?? 'canonical',
+        category: l.category ?? existing?.category ?? 'other',
+        region: l.region ?? existing?.region ?? '',
+        controlledBy: l.controlledBy ?? existing?.controlledBy ?? '',
+        accessLevel: l.accessLevel ?? existing?.accessLevel ?? 'public',
+        status: l.status ?? existing?.status ?? 'intact',
+        description: l.description ?? existing?.description ?? '',
+        atmosphere: l.atmosphere ?? existing?.atmosphere ?? '',
+        currentState: l.currentState ?? existing?.currentState ?? 'Ativo',
+        features: dedupeStrings([...(existing?.features ?? []), ...(l.addFeatures ?? [])]),
+        subLocations: nextSubLocations,
+        hiddenCues: l.hiddenCues ?? existing?.hiddenCues ?? '',
+        secrets: dedupeStrings([...(existing?.secrets ?? []), ...(l.addSecrets ?? [])]),
+        connectedLocationIds: existing?.connectedLocationIds ?? [],
+        notableFacts: dedupeStrings([...(existing?.notableFacts ?? []), ...l.addNotableFacts]),
+        tags: existing?.tags ?? [],
+        updatedAt: now,
+      };
+      const savedLoc = await this.saveLocation(campaignId, merged);
+      const locIdx = existingLocs.findIndex((loc) => loc.id === savedLoc.id);
+      if (locIdx >= 0) {
+        existingLocs[locIdx] = savedLoc;
+      } else {
+        existingLocs.push(savedLoc);
+      }
+    }
+    const resolveCharacterLocationId = (rawLocId?: string): string => {
+      const trimmed = rawLocId?.trim() ?? '';
+      if (!trimmed) return '';
+      const slug = slugifyId(trimmed, 'loc');
+      // Priority 1: Exact persisted location ID ALWAYS wins!
+      const exactId = existingLocs.find((loc) => loc.id === slug || loc.id === trimmed);
+      if (exactId) return exactId.id;
+      // Priority 2: Explicit deduplicated alias ID from this batch
+      const mapped = explicitLocationIdAliasMap.get(slug);
+      if (mapped) return mapped;
+      // Priority 3: Unambiguous name match ONLY (never guess between two homonymous locations!)
+      const normRaw = normLocName(trimmed);
+      if (normRaw.length >= 4) {
+        const byExactName = existingLocs.filter((loc) => normLocName(loc.name) === normRaw);
+        if (byExactName.length === 1) return byExactName[0].id;
+      }
+      return trimmed;
+    };
+
+    // 2. Upsert characters (match against existing roster first & resolve deduplicated currentLocationId!)
     const existingChars = await this.listCharacters(campaignId);
     const idAliasMap = new Map<string, string>();
     const touchedMemoryCharIds: string[] = [];
@@ -1241,6 +1434,10 @@ export class FileMemoryStore {
       }
       const existing = matched ?? (await this.getCharacter(campaignId, safeId));
       const stampedMemories = c.addMemories.map(stampMemory).filter(Boolean);
+      const resolvedLocId =
+        c.currentLocationId !== undefined
+          ? resolveCharacterLocationId(c.currentLocationId)
+          : (existing?.currentLocationId ?? '');
       const merged: CharacterFile = {
         id: safeId,
         name: existing?.name || c.name || safeId,
@@ -1254,7 +1451,7 @@ export class FileMemoryStore {
         status: c.status ?? existing?.status ?? 'active',
         subStatus: c.subStatus ?? existing?.subStatus ?? 'available',
         subStatusNote: c.subStatusNote ?? existing?.subStatusNote ?? '',
-        currentLocationId: c.currentLocationId ?? existing?.currentLocationId ?? '',
+        currentLocationId: resolvedLocId,
         // Protect permanent physical appearance & core personality of existing characters from transient scene overwrites
         appearance: existing?.appearance?.trim() ? existing.appearance : (c.appearance?.trim() ?? ''),
         personality: existing?.personality?.trim() ? existing.personality : (c.personality?.trim() ?? ''),
@@ -1283,68 +1480,17 @@ export class FileMemoryStore {
       }
     }
 
-    // 2. Upsert locations (+ surgical subLocationUpserts for rooms, objects placed in rooms, and new member quarters)
-    for (const l of scm.locationUpserts) {
-      const safeId = slugifyId(l.id || l.name, 'loc');
-      const existing = await this.getLocation(campaignId, safeId);
-      const nextSubLocations = [...(existing?.subLocations ?? [])];
-      for (const subUp of l.subLocationUpserts ?? []) {
-        const subId = slugifyId(subUp.id || subUp.name, 'sub');
-        const subIdx = nextSubLocations.findIndex(
-          (s) => s.id === subId || s.name.trim().toLowerCase() === subUp.name.trim().toLowerCase()
-        );
-        const prevSub = subIdx >= 0 ? nextSubLocations[subIdx] : undefined;
-        const remObj = new Set((subUp.removeNotableObjects ?? []).map((s) => s.trim().toLowerCase()));
-        const remOcc = new Set((subUp.removeTypicalOccupants ?? []).map((s) => s.trim().toLowerCase()));
-        const mergedSub = {
-          id: prevSub?.id ?? subId,
-          name: subUp.name || prevSub?.name || subId,
-          floorOrWing: subUp.floorOrWing ?? prevSub?.floorOrWing ?? '',
-          accessLevel: subUp.accessLevel ?? prevSub?.accessLevel ?? 'public',
-          status: subUp.status ?? prevSub?.status ?? 'intact',
-          description: subUp.description ?? prevSub?.description ?? '',
-          atmosphere: subUp.atmosphere ?? prevSub?.atmosphere ?? '',
-          currentState: subUp.currentState ?? prevSub?.currentState ?? '',
-          notableObjects: dedupeStrings([
-            ...(prevSub?.notableObjects ?? []).filter((o) => !remObj.has(o.trim().toLowerCase())),
-            ...(subUp.addNotableObjects ?? []),
-          ]),
-          typicalOccupants: dedupeStrings([
-            ...(prevSub?.typicalOccupants ?? []).filter((o) => !remOcc.has(o.trim().toLowerCase())),
-            ...(subUp.addTypicalOccupants ?? []),
-          ]),
-        };
-        if (subIdx >= 0) {
-          nextSubLocations[subIdx] = mergedSub;
-        } else {
-          nextSubLocations.push(mergedSub);
-        }
-      }
-      const merged: LocationFile = {
-        id: safeId,
-        name: l.name || existing?.name || safeId,
-        scope: l.scope ?? existing?.scope ?? 'canonical',
-        category: l.category ?? existing?.category ?? 'other',
-        region: l.region ?? existing?.region ?? '',
-        controlledBy: l.controlledBy ?? existing?.controlledBy ?? '',
-        accessLevel: l.accessLevel ?? existing?.accessLevel ?? 'public',
-        status: l.status ?? existing?.status ?? 'intact',
-        description: l.description ?? existing?.description ?? '',
-        atmosphere: l.atmosphere ?? existing?.atmosphere ?? '',
-        currentState: l.currentState ?? existing?.currentState ?? 'Ativo',
-        features: dedupeStrings([...(existing?.features ?? []), ...(l.addFeatures ?? [])]),
-        subLocations: nextSubLocations,
-        hiddenCues: l.hiddenCues ?? existing?.hiddenCues ?? '',
-        secrets: dedupeStrings([...(existing?.secrets ?? []), ...(l.addSecrets ?? [])]),
-        connectedLocationIds: existing?.connectedLocationIds ?? [],
-        notableFacts: dedupeStrings([...(existing?.notableFacts ?? []), ...l.addNotableFacts]),
-        tags: existing?.tags ?? [],
-        updatedAt: now,
-      };
-      await this.saveLocation(campaignId, merged);
-    }
-
-    // 3. Upsert relations (6-axis recalculation written incrementally to per-entity shards!)
+    // 3. Upsert relations sequentially per directed pair, enforcing episode caps against LIVE clamped state per step!
+    const MAX_POS_EPISODE_GAIN = 3;
+    const MAX_NEG_EPISODE_RELIEF = -3;
+    const capStepPositive = (curEpTotal: number, rawDelta: number): number => {
+      if (rawDelta <= 0) return rawDelta;
+      return Math.min(rawDelta, Math.max(0, MAX_POS_EPISODE_GAIN - curEpTotal));
+    };
+    const capStepRelief = (curEpTotal: number, rawDelta: number): number => {
+      if (rawDelta >= 0) return rawDelta;
+      return Math.max(rawDelta, Math.min(0, MAX_NEG_EPISODE_RELIEF - curEpTotal));
+    };
     const resolveRelEntityId = (rawId: string): string => {
       if (rawId === 'player') return 'player';
       const slug = slugifyId(rawId, 'npc');
@@ -1353,6 +1499,11 @@ export class FileMemoryStore {
       const matched = matchExistingCharacter(existingChars, rawId);
       return matched?.id ?? slug;
     };
+    const appliedRelationDeltas: Record<
+      string,
+      { affinity: number; trust: number; tension: number; fear: number; respect: number; attachment: number }
+    > = {};
+    let updatedRelationsCount = 0;
     if (scm.relationUpserts.length > 0) {
       const involvedIds = new Set<string>();
       for (const r of scm.relationUpserts) {
@@ -1360,46 +1511,93 @@ export class FileMemoryStore {
         involvedIds.add(resolveRelEntityId(r.toId));
       }
       const existingSubset = await this.getRelationsForEntities(campaignId, Array.from(involvedIds));
-      const updatedEntries: RelationEntry[] = [];
+      const initialByPair = new Map<string, RelationEntry>();
+      const runningByPair = new Map<string, RelationEntry>();
+      for (const rel of existingSubset) {
+        const pairKey = `${rel.fromId}__${rel.toId}`;
+        initialByPair.set(pairKey, rel);
+        runningByPair.set(pairKey, rel);
+      }
+      const touchedPairKeys = new Set<string>();
 
       for (const r of scm.relationUpserts) {
         const fromId = resolveRelEntityId(r.fromId);
         const toId = resolveRelEntityId(r.toId);
-        const existing = existingSubset.find((x) => x.fromId === fromId && x.toId === toId);
+        const pairKey = `${fromId}__${toId}`;
+        const deltaKey = `${fromId.toLowerCase()}->${toId.toLowerCase()}`;
+        const prev = runningByPair.get(pairKey);
 
-        if (existing) {
-          const isRomantic = r.isRomantic ?? existing.isRomantic ?? false;
-          const nextAttachment = clampAttachment(
-            (existing.attachment ?? 0) + (r.attachmentDelta ?? 0),
-            isRomantic
-          );
-          updatedEntries.push({
-            ...existing,
-            label: r.label ?? existing.label,
-            affinity: clamp((existing.affinity ?? 0) + (r.affinityDelta ?? 0), -10, 10),
-            trust: clamp(existing.trust + r.trustDelta, -10, 10),
-            tension: clamp(existing.tension + r.tensionDelta, 0, 10),
-            fear: clamp((existing.fear ?? 0) + (r.fearDelta ?? 0), 0, 10),
-            respect: clamp((existing.respect ?? 0) + (r.respectDelta ?? 0), -10, 10),
+        const epBudget = episodeRelationTotals
+          ? (episodeRelationTotals[deltaKey] ??= {
+              affinity: 0,
+              trust: 0,
+              tension: 0,
+              fear: 0,
+              respect: 0,
+              attachment: 0,
+            })
+          : null;
+
+        const affStep = epBudget ? capStepPositive(epBudget.affinity, r.affinityDelta ?? 0) : (r.affinityDelta ?? 0);
+        const truStep = epBudget ? capStepPositive(epBudget.trust, r.trustDelta) : r.trustDelta;
+        const resStep = epBudget ? capStepPositive(epBudget.respect, r.respectDelta ?? 0) : (r.respectDelta ?? 0);
+        const attStep = epBudget ? capStepPositive(epBudget.attachment, r.attachmentDelta ?? 0) : (r.attachmentDelta ?? 0);
+        const tenStep = epBudget ? capStepRelief(epBudget.tension, r.tensionDelta) : r.tensionDelta;
+        const feaStep = epBudget ? capStepRelief(epBudget.fear, r.fearDelta ?? 0) : (r.fearDelta ?? 0);
+
+        const prevBaseAff = prev?.baseAffinity ?? prev?.affinity ?? 0;
+        const prevTru = prev?.trust ?? 0;
+        const prevTen = prev?.tension ?? 0;
+        const prevFea = prev?.fear ?? 0;
+        const prevRes = prev?.respect ?? 0;
+        const prevAtt = prev?.attachment ?? 0;
+
+        const isRomantic = prev ? (r.isRomantic ?? prev.isRomantic ?? false) : Boolean(r.isRomantic);
+        const nextFear = clamp(prevFea + feaStep, 0, 10);
+        const nextAttachment = clampAttachment(prevAtt + attStep, isRomantic);
+        const nextBaseAffinity = clamp(prevBaseAff + affStep, -10, 10);
+        const nextAffinity = clampAffinityByFear(nextBaseAffinity, nextFear);
+        const nextTrust = clamp(prevTru + truStep, -10, 10);
+        const nextTension = clamp(prevTen + tenStep, 0, 10);
+        const nextRespect = clamp(prevRes + resStep, -10, 10);
+
+        if (epBudget) {
+          epBudget.affinity += nextBaseAffinity - prevBaseAff;
+          epBudget.trust += nextTrust - prevTru;
+          epBudget.tension += nextTension - prevTen;
+          epBudget.fear += nextFear - prevFea;
+          epBudget.respect += nextRespect - prevRes;
+          epBudget.attachment += nextAttachment - prevAtt;
+        }
+
+        if (prev) {
+          runningByPair.set(pairKey, {
+            ...prev,
+            label: r.label ?? prev.label,
+            baseAffinity: nextBaseAffinity,
+            affinity: nextAffinity,
+            trust: nextTrust,
+            tension: nextTension,
+            fear: nextFear,
+            respect: nextRespect,
             attachment: nextAttachment,
             isRomantic: isRomantic || nextAttachment > 10,
-            summary: r.summary ?? existing.summary,
-            history: r.addHistory ? dedupeStrings([...existing.history, r.addHistory]) : existing.history,
+            summary: r.summary ?? prev.summary,
+            history: r.addHistory ? dedupeStrings([...prev.history, r.addHistory]) : prev.history,
             updatedAt: now,
           });
         } else {
-          const isRomantic = Boolean(r.isRomantic);
-          const nextAttachment = clampAttachment(r.attachmentDelta ?? 0, isRomantic);
-          updatedEntries.push({
+          runningByPair.set(pairKey, {
             id: `rel_${crypto.randomUUID().slice(0, 6)}`,
             fromId,
             toId,
             label: r.label ?? 'Conhecido',
-            affinity: clamp(r.affinityDelta ?? 0, -10, 10),
-            trust: clamp(r.trustDelta, -10, 10),
-            tension: clamp(r.tensionDelta, 0, 10),
-            fear: clamp(r.fearDelta ?? 0, 0, 10),
-            respect: clamp(r.respectDelta ?? 0, -10, 10),
+            baseAffinity: nextBaseAffinity,
+            affinity: nextAffinity,
+            trust: nextTrust,
+            tension: nextTension,
+            fear: nextFear,
+            respect: nextRespect,
             attachment: nextAttachment,
             isRomantic: isRomantic || nextAttachment > 10,
             summary: r.summary ?? '',
@@ -1407,9 +1605,26 @@ export class FileMemoryStore {
             updatedAt: now,
           });
         }
+        touchedPairKeys.add(pairKey);
       }
 
-      await this.upsertRelationsIncremental(campaignId, updatedEntries);
+      const finalEntries: RelationEntry[] = [];
+      for (const pairKey of touchedPairKeys) {
+        const finalRel = runningByPair.get(pairKey)!;
+        const initRel = initialByPair.get(pairKey);
+        finalEntries.push(finalRel);
+        const deltaKey = `${finalRel.fromId.toLowerCase()}->${finalRel.toId.toLowerCase()}`;
+        appliedRelationDeltas[deltaKey] = {
+          affinity: (finalRel.affinity ?? 0) - (initRel?.affinity ?? 0),
+          trust: finalRel.trust - (initRel?.trust ?? 0),
+          tension: finalRel.tension - (initRel?.tension ?? 0),
+          fear: (finalRel.fear ?? 0) - (initRel?.fear ?? 0),
+          respect: (finalRel.respect ?? 0) - (initRel?.respect ?? 0),
+          attachment: (finalRel.attachment ?? 0) - (initRel?.attachment ?? 0),
+        };
+      }
+      updatedRelationsCount = finalEntries.length;
+      await this.upsertRelationsIncremental(campaignId, finalEntries);
     }
 
     // 4. Apply non-destructive narrative player updates (+ structured Latest Day direct memories & fuzzy condition cleanup)
@@ -1450,8 +1665,9 @@ export class FileMemoryStore {
     return {
       updatedCharacters: scm.characterUpserts.length,
       updatedLocations: scm.locationUpserts.length,
-      updatedRelations: scm.relationUpserts.length,
+      updatedRelations: updatedRelationsCount,
       touchedMemoryCharIds,
+      appliedRelationDeltas,
     };
   }
 
@@ -1679,7 +1895,7 @@ function dedupeStrings(arr: string[]): string[] {
   for (const item of arr) {
     const trimmed = item.trim();
     if (!trimmed) continue;
-    const key = trimmed.toLowerCase();
+    const key = trimmed.toLowerCase().replace(/[.。;,\s]+$/g, '');
     if (!seen.has(key)) {
       seen.add(key);
       out.push(trimmed);

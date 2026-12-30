@@ -315,33 +315,49 @@ export function SettingsView({ settings, onSaved }: SettingsViewProps) {
                   </>
                 )}
 
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="text-[11px] text-slate-400">
-                      Temperatura ({cfg.temperature})
-                    </label>
-                    <input
-                      type="range"
-                      min={0}
-                      max={1.5}
-                      step={0.05}
-                      value={cfg.temperature}
-                      onChange={(e) => updateAgent(role, { temperature: Number(e.target.value) })}
-                      className="mt-1.5 w-full accent-indigo-500"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-[11px] text-slate-400">Max Tokens</label>
-                    <input
-                      type="number"
-                      min={256}
-                      max={32768}
-                      value={cfg.maxTokens}
-                      onChange={(e) => updateAgent(role, { maxTokens: Number(e.target.value) || 2048 })}
-                      className="mt-1 w-full rounded-lg border border-slate-700 bg-[#0b0f18] px-2.5 py-1 text-xs text-slate-100"
-                    />
-                  </div>
-                </div>
+                {(() => {
+                  const isCliProvider = cfg.provider === 'agy_cli' || cfg.provider === 'codex_cli';
+                  return (
+                    <div className="space-y-1.5">
+                      <div className={`grid grid-cols-2 gap-3 ${isCliProvider ? 'opacity-50' : ''}`}>
+                        <div>
+                          <label className="text-[11px] text-slate-400">
+                            Temperatura ({cfg.temperature}){isCliProvider ? ' · gerenciado pelo CLI' : ''}
+                          </label>
+                          <input
+                            type="range"
+                            min={0}
+                            max={1.5}
+                            step={0.05}
+                            disabled={isCliProvider}
+                            value={cfg.temperature}
+                            onChange={(e) => updateAgent(role, { temperature: Number(e.target.value) })}
+                            className="mt-1.5 w-full accent-indigo-500 disabled:cursor-not-allowed"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[11px] text-slate-400">
+                            Max Tokens{isCliProvider ? ' · gerenciado pelo CLI' : ''}
+                          </label>
+                          <input
+                            type="number"
+                            min={256}
+                            max={32768}
+                            disabled={isCliProvider}
+                            value={cfg.maxTokens}
+                            onChange={(e) => updateAgent(role, { maxTokens: Number(e.target.value) || 2048 })}
+                            className="mt-1 w-full rounded-lg border border-slate-700 bg-[#0b0f18] px-2.5 py-1 text-xs text-slate-100 disabled:cursor-not-allowed"
+                          />
+                        </div>
+                      </div>
+                      {isCliProvider && (
+                        <p className="text-[10px] text-amber-300/85">
+                          O adaptador <code className="rounded bg-slate-800 px-1 py-0.5 text-amber-200">{cfg.provider}</code> envia apenas o modelo e o prompt; temperatura e limite de tokens são controlados pelo próprio CLI.
+                        </p>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 <div>
                   <label className="text-[11px] text-slate-400">Instrução Extra (Opcional)</label>
