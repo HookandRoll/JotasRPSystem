@@ -31,6 +31,7 @@ import {
   clampAttachment,
   computeRelationProfile,
   computeRequiredSuccesses,
+  getLiteDnDEnemyStats,
   getAttributeScaleLabel,
   getNextDnDLevelThreshold,
   getYzeAttributeUpgradeCost,
@@ -56,6 +57,7 @@ import {
   type LocationStatus,
   type PlayerSheet,
 } from '@rps/shared';
+import { LiteDnDSheetFields } from './LiteDnDSheetFields';
 import { api, type CampaignSnapshot } from '../api';
 
 interface WorldVaultViewProps {
@@ -757,58 +759,8 @@ export function WorldVaultView({ snapshot, onRefresh }: WorldVaultViewProps) {
               {/* LiteDnD stats */}
               {playerDraft.system === 'lite_dnd' && (
                 <>
+                  <LiteDnDSheetFields sheet={playerDraft} onChange={setPlayerDraft} />
                   <div className="grid grid-cols-3 gap-3">
-                    <div className="rounded-xl border border-slate-800 bg-[#0b0f18] p-3">
-                      <label className="text-[11px] text-slate-400">PV Atual / Máx</label>
-                      <div className="mt-1 flex items-center gap-2">
-                        <input
-                          type="number"
-                          value={playerDraft.hp.current}
-                          onChange={(e) =>
-                            setPlayerDraft({
-                              ...playerDraft,
-                              hp: { ...playerDraft.hp, current: Number(e.target.value) || 0 },
-                            })
-                          }
-                          className="w-16 rounded border border-slate-700 bg-[#141926] px-2 py-1 text-sm font-mono text-emerald-300"
-                        />
-                        <span className="text-slate-500">/</span>
-                        <input
-                          type="number"
-                          value={playerDraft.hp.max}
-                          onChange={(e) =>
-                            setPlayerDraft({
-                              ...playerDraft,
-                              hp: { ...playerDraft.hp, max: Math.max(1, Number(e.target.value) || 1) },
-                            })
-                          }
-                          className="w-16 rounded border border-slate-700 bg-[#141926] px-2 py-1 text-sm font-mono text-slate-200"
-                        />
-                      </div>
-                    </div>
-                    <div className="rounded-xl border border-slate-800 bg-[#0b0f18] p-3">
-                      <label className="text-[11px] text-slate-400">Classe de Armadura (CA)</label>
-                      <input
-                        type="number"
-                        value={playerDraft.ac}
-                        onChange={(e) =>
-                          setPlayerDraft({ ...playerDraft, ac: Math.max(1, Number(e.target.value) || 10) })
-                        }
-                        className="mt-1 w-20 rounded border border-slate-700 bg-[#141926] px-2 py-1 text-sm font-mono text-amber-300"
-                      />
-                    </div>
-                    <div className="rounded-xl border border-slate-800 bg-[#0b0f18] p-3">
-                      <label className="text-[11px] text-slate-400">Nível</label>
-                      <input
-                        type="number"
-                        min={1}
-                        value={playerDraft.level}
-                        onChange={(e) =>
-                          setPlayerDraft({ ...playerDraft, level: Math.max(1, Number(e.target.value) || 1) })
-                        }
-                        className="mt-1 w-20 rounded border border-slate-700 bg-[#141926] px-2 py-1 text-sm font-mono text-indigo-300"
-                      />
-                    </div>
                     <div className="rounded-xl border border-emerald-500/30 bg-[#0b0f18] p-3">
                       <label className="text-[11px] text-emerald-300">XP (Recurso)</label>
                       <input
@@ -1557,7 +1509,9 @@ export function WorldVaultView({ snapshot, onRefresh }: WorldVaultViewProps) {
                               </select>
                             </div>
                             <span className="rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] text-rose-200">
-                              ~{reqSucc} sucesso{reqSucc > 1 ? 's' : ''} p/ derrubar
+                              {snapshot.meta.system === 'lite_dnd'
+                                ? `CA ${getLiteDnDEnemyStats(tLvl).ac} · ${getLiteDnDEnemyStats(tLvl).hp} PV`
+                                : `~${reqSucc} sucesso${reqSucc > 1 ? 's' : ''} p/ derrubar`}
                             </span>
                           </div>
                           <div className="flex flex-wrap items-center gap-1.5">

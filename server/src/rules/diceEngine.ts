@@ -7,6 +7,7 @@ import type {
   YzeRollResult,
 } from '@rps/shared';
 import { formatCombatResolutionSummaryLine } from './combatEngine.js';
+import { formatLiteDnDCombatSummary } from './liteDnDCombatEngine.js';
 
 export type RandomIntFn = (min: number, max: number) => number;
 
@@ -58,6 +59,11 @@ export function rollLiteDnD(
         isCriticalSuccess: false,
         isCriticalFailure: false,
         requestId: input.requestId,
+        combatAction: input.combatAction,
+        targetId: input.targetId,
+        targetName: input.targetName,
+        areaAttack: input.areaAttack,
+        triggerEnemyCounterAttack: input.triggerEnemyCounterAttack,
         timestamp,
       };
     }
@@ -112,6 +118,11 @@ export function rollLiteDnD(
     isCriticalSuccess,
     isCriticalFailure,
     requestId: input.requestId,
+    combatAction: input.combatAction,
+    targetId: input.targetId,
+    targetName: input.targetName,
+    areaAttack: input.areaAttack,
+    triggerEnemyCounterAttack: input.triggerEnemyCounterAttack,
     timestamp,
   };
 }
@@ -243,9 +254,12 @@ export function formatRollResultText(result: LiteDnDRollResult | YzeRollResult):
         : '';
     const dcPart =
       result.dc !== undefined
-        ? ` vs CD ${result.dc} → ${result.success ? 'SUCESSO' : 'FALHA'}`
+        ? ` vs ${result.combatAction === 'attack' ? 'CA' : 'CD'} ${result.dc} → ${result.success ? 'SUCESSO' : 'FALHA'}`
         : '';
-    return `🎲 [LiteDnD] ${result.reason}: ${result.formula} = [${result.rolls.join(', ')}] → Total ${result.total}${dcPart}${crit}`;
+    const combatSummary = result.combatResolution
+      ? `\n${formatLiteDnDCombatSummary(result.combatResolution)}`
+      : '';
+    return `🎲 [LiteDnD] ${result.reason}: ${result.formula} = [${result.rolls.join(', ')}] → Total ${result.total}${dcPart}${crit}${combatSummary}`;
   }
 
   const pushTag = result.pushed ? ' (PUSH ROLL!)' : '';

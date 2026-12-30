@@ -15,7 +15,9 @@ import {
   CHARACTER_MEDIUM_MEMORY_WINDOW,
   CHARACTER_RECENT_MEMORY_LIMIT,
   computeRelationProfile,
-  computeRequiredSuccesses,
+  computeTrackerCapacity,
+  formatDiceSpec,
+  getLiteDnDAttackDamage,
   GmdNetworkProposalOutputSchema,
   GmdNextEpisodeOutputSchema,
   GmdSeasonPlanOutputSchema,
@@ -31,6 +33,7 @@ import {
   WorldRegenerationOutputSchema,
   type AiCastGenerationOutput,
   type Arc,
+  type CampaignSystem,
   type CharacterFile,
   type CharacterTier,
   type CombatTargetTracker,
@@ -41,6 +44,7 @@ import {
   type GmdSeasonPlanOutput,
   type KeeperTurnClockOutput,
   type KeeperUpdateOutput,
+  type LiteDnDRollResult,
   type PipelineStepResult,
   type PlayerSheet,
   type PlotSeed,
@@ -82,6 +86,11 @@ import {
   isDeterministicCombatRoll,
   resolveYzeCombatTurn,
 } from '../rules/combatEngine.js';
+import {
+  formatLiteDnDCombatForNarrator,
+  isLiteDnDCombatRoll,
+  resolveLiteDnDCombatTurn,
+} from '../rules/liteDnDCombatEngine.js';
 import { evaluateEpisodeXpDeterministic, evaluateEpisodeXpWithAgent } from '../rules/xpEngine.js';
 import {
   advanceTimelineClock,
@@ -112,6 +121,8 @@ interface TurnReversalSnapshot {
   combatTrackersAfter?: CombatTargetTracker[];
   playerCombatHpBefore?: number | null;
   playerCombatHpAfter?: number | null;
+  playerSheetHpBefore?: number;
+  playerSheetHpAfter?: number;
   combatAdvantageDiceBefore?: number | null;
   combatAdvantageDiceAfter?: number | null;
   playerAttributeKey?: string;
@@ -400,8 +411,8 @@ function parseCombatUpdatePayload(raw: string): ParsedCombatUpdate | null {
     );
     const rawCon = coerceOptionalInt(rec.constitution ?? rec.con ?? rec.const);
     const constitution = rawCon !== undefined ? Math.max(1, Math.min(10, rawCon)) : undefined;
-    const rawAdd = coerceOptionalInt(rec.addSuccesses ?? rec.delta ?? rec.damage ?? rec.hits ?? rec.successesAdded);
-    const addSuccesses = rawAdd !== undefined && rawAdd > 0 ? Math.min(100, rawAdd) : undefined;
+    const rawAdd = coerceOptionalInt(rec.addSuccesses ?? rec.addDamage ?? rec.delta ?? rec.damage ?? rec.hits ?? rec.successesAdded);
+    const addSuccesses = rawAdd !== undefined && rawAdd > 0 ? Math.min(999, rawAdd) : undefined;
     const rawSource = String(rec.source ?? rec.attacker ?? rec.origin ?? '').trim().toLowerCase();
     const source: 'player' | 'ally' | undefined =
       rawSource === 'ally' || rawSource === 'aliado' || rawSource === 'npc' || rec.allyHit === true || rec.byAlly === true
@@ -421,11 +432,14 @@ function parseCombatUpdatePayload(raw: string): ParsedCombatUpdate | null {
   return { ...(clear ? { clear: true } : {}), ...(topLevelAreaAttack ? { areaAttack: true } : {}), targets };
 }
 
+const LITE_DND_ALLY_DAMAGE_CAP = 20;
+
 export function applyCombatUpdateToTrackers(
   snapshot: Pick<CampaignSnapshot, 'characters' | 'worldState'>,
   existingTrackers: CombatTargetTracker[],
   update: ParsedCombatUpdate,
-  rollValidation?: { confirmedPlayerSuccesses?: number; nonRollCap?: number }
+  rollValidation?: { confirmedPlayerSuccesses?: number; nonRollCap?: number },
+  system: CampaignSystem = 'hero_world_yze'
 ): CombatTargetTracker[] {
   if (update.clear && update.targets.length === 0) {
     return [];
@@ -496,7 +510,7 @@ export function applyCombatUpdateToTrackers(
       matchedMook?.constitution ??
       dir.constitution ??
       threatLevel;
-    const requiredSuccesses = computeRequiredSuccesses(threatLevel, constitution);
+    const requiredSuccesses = computeTrackerCapacity(system, threatLevel, constitution);
 
     // 2. Match existing tracker if already on board
     const existingIdx = next.findIndex((t) => {
@@ -569,7 +583,7 @@ export function applyCombatUpdateToTrackers(
         appliedPlayer = c.playerAddSuccesses;
       }
     }
-    const appliedAlly = c.allyAddSuccesses > 0 ? Math.min(3, c.allyAddSuccesses) : 0;
+    const appliedAlly = c.allyAddSuccesses > 0 ? Math.min(system === 'lite_dnd' ? LITE_DND_ALLY_DAMAGE_CAP : 3, c.allyAddSuccesses) : 0;
     const added = appliedPlayer + appliedAlly;
 
     if (c.existingIdx >= 0) {
@@ -614,6 +628,12 @@ export function applyCombatUpdateToTrackers(
   }
 
   return next;
+}
+
+function liteDnDNarratedDamageCap(roll: LiteDnDRollResult, player: PlayerSheet): number {
+  if (roll.combatResolution?.action === 'attack' || roll.success === false || player.system !== 'lite_dnd') return 0;
+  const { count, sides, bonus } = getLiteDnDAttackDamage(player, roll.attribute);
+  return Math.max(1, count * sides + bonus);
 }
 
 function coerceOptionalInt(val: unknown): number | undefined {
@@ -1704,7 +1724,8 @@ export class AgentOrchestrator {
         refreshedSnapshot,
         updatedEpisode.combatTrackers ?? [],
         combatUpdate,
-        { nonRollCap: 10 }
+        { nonRollCap: 10 },
+        snapshot.meta.system
       );
       await this.store.writeRecord(campaignId, 'turn_effects', entry.id, {
         entryId: entry.id,
@@ -1851,6 +1872,24 @@ export class AgentOrchestrator {
           }
         }
       }
+    }
+
+    if (rollResult.system === 'lite_dnd' && isLiteDnDCombatRoll(rollResult)) {
+      const livePlayer = await this.store.getPlayer(campaignId);
+      if (livePlayer.system !== 'lite_dnd') throw new Error('Ficha incompatível.');
+      const trackersBefore = episode.combatTrackers ?? [];
+      const out = resolveLiteDnDCombatTurn({ player: livePlayer, trackers: trackersBefore, roll: rollResult });
+      const diffs = computeCombatTargetDiffs(trackersBefore, out.nextTrackers);
+      episode.combatTrackers = out.nextTrackers;
+      await this.store.savePlayer(campaignId, out.nextPlayer);
+      rollResult = { ...rollResult, combatResolution: out.resolution };
+      combatCommitReversal = {
+        entryId: '',
+        ...(diffs.length > 0 ? { combatTargetDiffs: diffs } : {}),
+        playerSheetHpBefore: livePlayer.hp.current,
+        playerSheetHpAfter: out.nextPlayer.hp.current,
+      };
+      stateMutatedByCombat = true;
     }
 
     await this.store.writeRecord(campaignId, 'rolls', rollResult.id, {
@@ -2029,24 +2068,33 @@ export class AgentOrchestrator {
       return null;
     })();
     const effectiveRoll = latestRoll ?? precedingLogOnlyRoll;
-    const serverCombatResolution =
-      effectiveRoll?.system === 'hero_world_yze' ? effectiveRoll.combatResolution : undefined;
+    const isLiteDnD = snapshot.meta.system === 'lite_dnd';
+    const serverCombatResolution = effectiveRoll?.combatResolution;
+    const serverCombatText =
+      effectiveRoll?.system === 'lite_dnd'
+        ? effectiveRoll.combatResolution &&
+          formatLiteDnDCombatForNarrator(effectiveRoll.combatResolution, activeSceneMode, snapshot.player.name)
+        : effectiveRoll?.combatResolution &&
+          formatCombatResolutionForNarrator(effectiveRoll.combatResolution, activeSceneMode, snapshot.player.name);
+    const addField = isLiteDnD ? 'addDamage' : 'addSuccesses';
     const combatReminderBlock =
       activeSceneMode !== 'normal' || currentTrackers.length > 0 || Boolean(serverCombatResolution)
         ? [
             currentTrackers.length > 0
               ? `Placar de Combate Atual: ${currentTrackers
-                  .map((t) => `${t.name} (${t.currentSuccesses}/${t.requiredSuccesses} sucessos · ${t.status === 'defeated' ? 'DERROTADO' : t.status === 'staggered' ? 'ABALADO' : 'DE PÉ'})`)
+                  .map((t) => `${t.name} (${isLiteDnD ? `${Math.max(0, t.requiredSuccesses - t.currentSuccesses)}/${t.requiredSuccesses} PV` : `${t.currentSuccesses}/${t.requiredSuccesses} sucessos`} · ${t.status === 'defeated' ? 'DERROTADO' : t.status === 'staggered' ? 'ABALADO' : 'DE PÉ'})`)
                   .join(' | ')}`
               : `Placar de Combate Atual: vazio (nenhum alvo cadastrado ainda).`,
-            serverCombatResolution
-              ? formatCombatResolutionForNarrator(serverCombatResolution, activeSceneMode, snapshot.player.name)
+            serverCombatText
+              ? serverCombatText
+              : effectiveRoll?.system === 'lite_dnd' && effectiveRoll.success !== false && snapshot.player.system === 'lite_dnd'
+                ? `Se a ação rolada feriu um alvo do Placar, inclua "addDamage" para ele no <COMBAT_UPDATE> (referência: ${formatDiceSpec(getLiteDnDAttackDamage(snapshot.player, effectiveRoll.attribute))}).`
               : effectiveRoll && effectiveRoll.system === 'hero_world_yze' && effectiveRoll.successes > 0
                 ? `Rolagem confirmada neste turno: ${effectiveRoll.successes} sucesso(s). Se acertou algum alvo do Placar, inclua "addSuccesses": ${effectiveRoll.successes} para ele no <COMBAT_UPDATE>.`
                 : '',
             serverCombatResolution
-              ? `OPCIONAL EM ${activeSceneMode.toUpperCase()}: só inclua <COMBAT_UPDATE> se um NOVO reforço entrar em cena ("addSuccesses":0), se um NPC aliado acertar ("source":"ally") ou <COMBAT_UPDATE>{"clear":true}</COMBAT_UPDATE> se o combate terminou.`
-              : `OBRIGATÓRIO EM ${activeSceneMode.toUpperCase()}: ao final da resposta (junto a <SCENE_STATE>), inclua a tag <COMBAT_UPDATE>{"targets":[{"name":"Nome Exato do Inimigo","threatLevel":5,"constitution":6,"addSuccesses":0,"notes":"estado tático"}]}</COMBAT_UPDATE> sempre que houver inimigos ativos, dano confirmado ou reforços — ou <COMBAT_UPDATE>{"clear":true}</COMBAT_UPDATE> se o combate/simulação foi encerrado.`,
+              ? `OPCIONAL EM ${activeSceneMode.toUpperCase()}: só inclua <COMBAT_UPDATE> se um NOVO reforço entrar em cena ("${addField}":0), se um NPC aliado acertar ("source":"ally") ou <COMBAT_UPDATE>{"clear":true}</COMBAT_UPDATE> se o combate terminou.`
+              : `OBRIGATÓRIO EM ${activeSceneMode.toUpperCase()}: ao final da resposta (junto a <SCENE_STATE>), inclua a tag <COMBAT_UPDATE>{"targets":[{"name":"Nome Exato do Inimigo","threatLevel":5,"constitution":6,"${addField}":0,"notes":"estado tático"}]}</COMBAT_UPDATE> sempre que houver inimigos ativos, dano confirmado ou reforços — ou <COMBAT_UPDATE>{"clear":true}</COMBAT_UPDATE> se o combate/simulação foi encerrado.`,
           ]
             .filter(Boolean)
             .join('\n')
@@ -2224,12 +2272,15 @@ export class AgentOrchestrator {
             ? { confirmedPlayerSuccesses: 0 }
             : effectiveRoll?.system === 'hero_world_yze'
               ? { confirmedPlayerSuccesses: effectiveRoll.successes }
-              : { nonRollCap: 10 };
+              : effectiveRoll?.system === 'lite_dnd'
+                ? { confirmedPlayerSuccesses: liteDnDNarratedDamageCap(effectiveRoll, snapshot.player) }
+                : { nonRollCap: 10 };
         const appliedTrackers = applyCombatUpdateToTrackers(
           snapshot,
           episode.combatTrackers ?? [],
           combatUpdate,
-          rollValidation
+          rollValidation,
+          snapshot.meta.system
         );
         const diffs = computeCombatTargetDiffs(trackersBefore, appliedTrackers);
         if (diffs.length > 0) {
@@ -2753,6 +2804,13 @@ export class AgentOrchestrator {
         (episode.playerCombatHp ?? null) === eff.playerCombatHpAfter
       ) {
         episode.playerCombatHp = eff.playerCombatHpBefore === null ? undefined : eff.playerCombatHpBefore;
+      }
+      if (eff.playerSheetHpBefore !== undefined && eff.playerSheetHpAfter !== undefined) {
+        const livePlayer = await this.store.getPlayer(campaignId);
+        if (livePlayer.system === 'lite_dnd' && livePlayer.hp.current === eff.playerSheetHpAfter) {
+          livePlayer.hp.current = eff.playerSheetHpBefore;
+          await this.store.savePlayer(campaignId, livePlayer);
+        }
       }
       if (
         eff.combatAdvantageDiceBefore !== undefined &&

@@ -12,6 +12,8 @@ import {
   CHARACTER_SUBSTATUS_LABELS,
   computeRelationProfile,
   computeRequiredSuccesses,
+  formatDiceSpec,
+  getLiteDnDEnemyStats,
   computeYzeCombatMaxHp,
   getAttributeScaleLabel,
   LOCATION_ACCESS_LABELS,
@@ -27,6 +29,11 @@ import {
   type Season,
   type TranscriptEntry,
 } from '@rps/shared';
+
+function describeLiteDnDEnemy(threatLevel: number): string {
+  const { ac, hp, attackBonus, damage } = getLiteDnDEnemyStats(threatLevel);
+  return `CA ${ac} · ${hp} PV · ataque +${attackBonus} (${formatDiceSpec(damage)})`;
+}
 
 export interface NarratorContextPack {
   season: Season;
@@ -550,7 +557,7 @@ export function buildNarratorContextPack(
 
   const playerCoreLine =
     snapshot.player.system === 'lite_dnd'
-      ? `Protagonista: ${snapshot.player.name} (${snapshot.player.archetype} Nv.${snapshot.player.level}) | PV ${snapshot.player.hp.current}/${snapshot.player.hp.max} | CA ${snapshot.player.ac} | Atributos: ${Object.entries(snapshot.player.attributes).map(([k, v]) => `${k} ${v}`).join(', ')}${customResText} | Condições: ${snapshot.player.conditions.join(', ') || 'Nenhuma'} | Inventário: ${snapshot.player.inventory.join(', ') || 'Vazio'}`
+      ? `Protagonista: ${snapshot.player.name} (${snapshot.player.archetype} Nv.${snapshot.player.level}) | PV ${snapshot.player.hp.current}/${snapshot.player.hp.max} | CA ${snapshot.player.ac} | Habilidades: ${snapshot.player.abilities.join(', ') || 'Nenhuma'} | Atributos: ${Object.entries(snapshot.player.attributes).map(([k, v]) => `${k} ${v}`).join(', ')}${customResText} | Condições: ${snapshot.player.conditions.join(', ') || 'Nenhuma'} | Inventário: ${snapshot.player.inventory.join(', ') || 'Vazio'}`
       : `Protagonista: ${snapshot.player.name} ("${snapshot.player.codename}" — ${snapshot.player.archetype}) | Atributos: ${Object.entries(snapshot.player.attributes).map(([k, v]) => `${k} ${v.current}/${v.max}`).join(', ')}${yzeCombatVitalityText} | ${snapshot.ruleSystem.powerDiceLabel}: ${snapshot.player.powers.map((p) => `${p.name} (${p.dice}d6)`).join(', ') || 'Nenhum'} | Stress: ${snapshot.player.stress} | Pontos Heroicos: ${snapshot.player.heroPoints}${customResText} | Condições: ${snapshot.player.conditions.join(', ') || 'Nenhuma'} | Inventário: ${snapshot.player.inventory.join(', ') || 'Vazio'}`;
 
   const playerDiaryEntries = snapshot.player.diary ?? [];
@@ -848,7 +855,7 @@ export function buildNarratorContextPack(
             const lines = [
               `### ${c.name} (id: "${c.id}" | status: ${statusSummary} | papel: ${c.role})`,
               tlMeta && resolvedLvl
-                ? `- **Nível de Ameaça:** ${tlMeta.label} (${snapshot.meta.system === 'hero_world_yze' ? `Mod YZE sugerido: ${yzeFmt} · ~${reqSucc} sucesso(s) p/ derrubar` : `CD sugerida: ${tlMeta.dndDc}`}) — ${tlMeta.summary}`
+                ? `- **Nível de Ameaça:** ${tlMeta.label} (${snapshot.meta.system === 'hero_world_yze' ? `Mod YZE sugerido: ${yzeFmt} · ~${reqSucc} sucesso(s) p/ derrubar` : describeLiteDnDEnemy(resolvedLvl)}) — ${tlMeta.summary}`
                 : '',
               statsLine,
               c.appearance ? `- **Aparência Física:** ${c.appearance}` : '',
@@ -941,12 +948,17 @@ export function buildNarratorContextPack(
     }
   }
 
+  const isLiteDnD = snapshot.meta.system === 'lite_dnd';
   const activeCombatTrackers = (episode.combatTrackers ?? []).filter((t) => t.status !== 'retreated');
   if (activeCombatTrackers.length > 0) {
     dynamicSections.push(
       ``,
-      `## Placar de Combate Ativo (Contador de Sucessos para Derrubar — OBEDEÇA RIGOROSAMENTE!)`,
-      `> REGRA DE COMBATE: Um inimigo só cai ou é derrotado fisicamente quando seus sucessos acumulados atingem o total necessário (ou por fraqueza tática explícita). Se um oponente pesado (ex.: Juggernaut, Hulk) levou 2/12 sucessos, ele sente o impacto mas CONTINUA lutando e avançando!`,
+      isLiteDnD
+        ? `## Placar de Combate Ativo (PV Restantes — OBEDEÇA RIGOROSAMENTE!)`
+        : `## Placar de Combate Ativo (Contador de Sucessos para Derrubar — OBEDEÇA RIGOROSAMENTE!)`,
+      isLiteDnD
+        ? `> REGRA DE COMBATE: Um inimigo só cai quando seus PV chegam a 0 (ou por fraqueza tática explícita). Enquanto tiver PV, ele sente os golpes mas CONTINUA lutando!`
+        : `> REGRA DE COMBATE: Um inimigo só cai ou é derrotado fisicamente quando seus sucessos acumulados atingem o total necessário (ou por fraqueza tática explícita). Se um oponente pesado (ex.: Juggernaut, Hulk) levou 2/12 sucessos, ele sente o impacto mas CONTINUA lutando e avançando!`,
       ...activeCombatTrackers.map((t) => {
         const pct = Math.round((t.currentSuccesses / t.requiredSuccesses) * 100);
         const stateTag =
@@ -961,10 +973,10 @@ export function buildNarratorContextPack(
             ? ''
             : t.engaged === false
               ? ' · [Sem contra-ataque direto]'
-              : ` · [Atacando: ${t.threatLevel + 2}d6]`;
+              : ` · [Atacando: ${isLiteDnD ? describeLiteDnDEnemy(t.threatLevel) : `${t.threatLevel + 2}d6`}]`;
         const condLabel = t.conditions && t.conditions.length > 0 ? ` · Condições: ${t.conditions.join(', ')}` : '';
         const noteLabel = t.notes.trim() ? ` | Nota tática: ${t.notes.trim()}` : '';
-        return `- **${t.name}** [Tier ${t.threatLevel}/10${conLabel}${engageLabel}]: **${t.currentSuccesses}/${t.requiredSuccesses} sucessos** (${stateTag})${condLabel}${noteLabel}`;
+        return `- **${t.name}** [Tier ${t.threatLevel}/10${conLabel}${engageLabel}]: **${isLiteDnD ? `${Math.max(0, t.requiredSuccesses - t.currentSuccesses)}/${t.requiredSuccesses} PV` : `${t.currentSuccesses}/${t.requiredSuccesses} sucessos`}** (${stateTag})${condLabel}${noteLabel}`;
       })
     );
   }
@@ -1106,7 +1118,7 @@ export function buildNarratorContextPack(
         const modStr =
           snapshot.meta.system === 'hero_world_yze'
             ? `Mod YZE: ${yzeMod >= 0 ? `+${yzeMod}` : yzeMod}`
-            : `CD: ${tm.dndDc}`;
+            : describeLiteDnDEnemy(resolveThreatLevel(b) ?? 2);
         const facLabel = factionNamesForMook(b.id, b.factionId);
         return `- **${b.name}** [${tm.label} | ${modStr} | Facção: ${facLabel}] — ${b.role}. ${b.equipmentOrPowers ? `Equip./Poderes: ${b.equipmentOrPowers}. ` : ''}${b.tactics ? `Tática: ${b.tactics}. ` : ''}${b.weaknesses ? `Fraqueza: ${b.weaknesses}.` : ''}`;
       })

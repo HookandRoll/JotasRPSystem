@@ -17,6 +17,12 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  computeLiteDnDRollModifier,
+  formatDiceSpec,
+  getLiteDnDAttackDamage,
+  getLiteDnDEnemyStats,
+  LITE_DND_DEFEND_AC_BONUS,
+  LITE_DND_HEAL_DC,
   liteDnDModifier,
   YZE_STUNT_OPTIONS,
   type CombatActionKind,
@@ -30,6 +36,7 @@ import {
   type YzeRollResult,
 } from '@rps/shared';
 import { api } from '../api';
+import { LiteDnDCombatPreview, LiteDnDModifierBreakdown, remainingHp } from './LiteDnDCombat';
 
 interface DiceRollerPanelProps {
   campaignId: string;
@@ -109,7 +116,7 @@ export function DiceRollerPanel({
     [aliveTrackers, selectedTargetId]
   );
   const combatModeAvailable =
-    player.system === 'hero_world_yze' && (aliveTrackers.length > 0 || sceneMode !== 'normal');
+    aliveTrackers.length > 0 || (player.system === 'hero_world_yze' && sceneMode !== 'normal');
 
   useEffect(() => {
     if (!combatModeAvailable) {
@@ -128,7 +135,22 @@ export function DiceRollerPanel({
   function applyIntentPreset(nextAction: CombatActionKind) {
     setCombatAction(nextAction);
     if (nextAction !== 'attack') setAreaAttack(false);
-    if (player.system !== 'hero_world_yze') return;
+    if (player.system === 'lite_dnd') {
+      const score = (key: string): number => player.attributes[key] ?? 0;
+      const preset: Record<CombatActionKind, { attribute: string; reason: string }> = {
+        attack: {
+          attribute: score('DES') > score('FOR') ? 'DES' : 'FOR',
+          reason: selectedTarget ? `Ataque contra ${selectedTarget.name}` : 'Ataque em Combate',
+        },
+        heal: { attribute: 'CON', reason: 'Recuperar o fôlego' },
+        defend: { attribute: 'DES', reason: 'Defesa / Esquiva' },
+        none: { attribute: dndAttr, reason: 'Teste de Ação' },
+      };
+      if (preset[nextAction].attribute in player.attributes) setDndAttr(preset[nextAction].attribute);
+      setDndSkill('');
+      if (!pendingRequest) setReason(preset[nextAction].reason);
+      return;
+    }
 
     const norm = (s: string) =>
       s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
@@ -195,6 +217,8 @@ export function DiceRollerPanel({
       setDndAdvantage(pendingRequest.advantage ?? 'normal');
       setDndDc(pendingRequest.dc ? String(pendingRequest.dc) : '');
       setDndFormula('');
+      const requestsAttack = /ataque|atac|golpe(ar|ie)|acertar/i.test(pendingRequest.reason);
+      setCombatAction(requestsAttack && aliveTrackers.length > 0 ? 'attack' : 'none');
     } else if (pendingRequest.system === 'hero_world_yze' && player.system === 'hero_world_yze') {
       if (pendingRequest.attribute && pendingRequest.attribute in player.attributes) {
         setYzeAttr(pendingRequest.attribute);
@@ -236,11 +260,14 @@ export function DiceRollerPanel({
   }, [player, yzeHeroSpend]);
 
   const dndTotalMod = useMemo(() => {
-    if (player.system !== 'lite_dnd') return 0;
-    const attrMod = liteDnDModifier(player.attributes[dndAttr] ?? 10);
-    const skillMod = dndSkill ? player.skills[dndSkill] ?? 0 : 0;
-    return attrMod + skillMod + dndBonus;
-  }, [player, dndAttr, dndSkill, dndBonus]);
+    if (player.system !== 'lite_dnd') return null;
+    return computeLiteDnDRollModifier(player, {
+      attribute: dndAttr,
+      skill: dndSkill || undefined,
+      action: combatModeAvailable ? combatAction : 'none',
+      bonus: dndBonus,
+    });
+  }, [player, dndAttr, dndSkill, dndBonus, combatAction, combatModeAvailable]);
 
   const yzePool = useMemo(() => {
     if (player.system !== 'hero_world_yze') {
@@ -258,16 +285,22 @@ export function DiceRollerPanel({
     setRolling(true);
     try {
       if (player.system === 'lite_dnd') {
+        const action: CombatActionKind = combatModeAvailable ? combatAction : 'none';
+        const target = action === 'attack' && !areaAttack ? selectedTarget : null;
         const res = await api.rollDice(campaignId, {
           system: 'lite_dnd',
           reason: reason.trim() || 'Teste LiteDnD',
           attribute: dndAttr,
           skill: dndSkill || undefined,
-          modifier: dndTotalMod,
+          modifier: dndTotalMod?.total ?? 0,
           advantage: dndAdvantage,
-          dc: dndDc ? Number(dndDc) : undefined,
+          dc: action === 'none' && dndDc ? Number(dndDc) : undefined,
           formula: dndFormula.trim() || undefined,
           requestId: pendingRequest?.id,
+          ...(action !== 'none' ? { combatAction: action } : {}),
+          ...(target ? { targetId: target.id } : {}),
+          ...(action === 'attack' && areaAttack ? { areaAttack: true } : {}),
+          ...(action === 'none' && triggerEnemyCounter ? { triggerEnemyCounterAttack: true } : {}),
         });
         setStagedRoll(res);
         await onPlayerUpdated();
@@ -462,7 +495,7 @@ export function DiceRollerPanel({
           </div>
         )}
 
-        {/* YZE Combat Action Selector (Attack / Heal / Defend / Narrative) */}
+        {/* Combat Action Selector (Attack / Heal / Defend / Narrative) */}
         {combatModeAvailable && (
           <div className="rounded-xl border border-rose-500/30 bg-[#140f1b] p-2.5 space-y-2">
             <div className="flex items-center justify-between text-[10px]">
@@ -479,7 +512,7 @@ export function DiceRollerPanel({
               {(
                 [
                   { id: 'attack', label: 'Atacar', icon: Swords, activeCls: 'bg-rose-600 text-white border-rose-400' },
-                  { id: 'heal', label: 'Regen.', icon: Heart, activeCls: 'bg-emerald-600 text-white border-emerald-400' },
+                  { id: 'heal', label: player.system === 'lite_dnd' ? 'Recuperar' : 'Regen.', icon: Heart, activeCls: 'bg-emerald-600 text-white border-emerald-400' },
                   { id: 'defend', label: 'Defender', icon: Shield, activeCls: 'bg-cyan-600 text-white border-cyan-400' },
                   { id: 'none', label: 'Narrat.', icon: Sparkles, activeCls: 'bg-slate-600 text-white border-slate-400' },
                 ] as const
@@ -515,7 +548,10 @@ export function DiceRollerPanel({
                     </span>
                   ) : selectedTarget ? (
                     <span className="font-semibold text-rose-200 truncate">
-                      Alvo: {selectedTarget.name} ({selectedTarget.currentSuccesses}/{selectedTarget.requiredSuccesses})
+                      Alvo: {selectedTarget.name}{' '}
+                      {player.system === 'lite_dnd'
+                        ? `(CA ${getLiteDnDEnemyStats(selectedTarget.threatLevel).ac} · ${remainingHp(selectedTarget)}/${selectedTarget.requiredSuccesses} PV · dano ${formatDiceSpec(getLiteDnDAttackDamage(player, dndAttr))})`
+                        : `(${selectedTarget.currentSuccesses}/${selectedTarget.requiredSuccesses})`}
                     </span>
                   ) : (
                     <span className="text-amber-300">
@@ -540,13 +576,22 @@ export function DiceRollerPanel({
 
             {combatAction === 'heal' && (
               <div className="rounded-lg bg-emerald-500/10 border border-emerald-500/25 px-2.5 py-1.5 text-[10px] text-emerald-200">
-                Cada sucesso recupera <strong>+2 HP</strong> (atual: {playerCombatHp ?? playerMaxCombatHp ?? 12}/{playerMaxCombatHp ?? 12}). Inimigos engajados ainda contra-atacam neste turno!
+                {player.system === 'lite_dnd' ? (
+                  <>CD {LITE_DND_HEAL_DC}: recupera <strong>1d8 + CON + nível</strong> em PV</>
+                ) : (
+                  <>Cada sucesso recupera <strong>+2 HP</strong></>
+                )}{' '}
+                (atual: {playerCombatHp ?? playerMaxCombatHp ?? 12}/{playerMaxCombatHp ?? 12}). Inimigos engajados ainda contra-atacam neste turno!
               </div>
             )}
 
             {combatAction === 'defend' && (
               <div className="rounded-lg bg-cyan-500/10 border border-cyan-500/25 px-2.5 py-1.5 text-[10px] text-cyan-200">
-                Cada sucesso bloqueia <strong>1 acerto</strong> do contra-ataque inimigo neste turno.
+                {player.system === 'lite_dnd' ? (
+                  <>O total da rolagem vira sua <strong>CA neste turno</strong> (mínimo {player.ac + LITE_DND_DEFEND_AC_BONUS}).</>
+                ) : (
+                  <>Cada sucesso bloqueia <strong>1 acerto</strong> do contra-ataque inimigo neste turno.</>
+                )}
               </div>
             )}
 
@@ -645,6 +690,7 @@ export function DiceRollerPanel({
                 <label className="text-[11px] text-slate-400">CD (Opcional)</label>
                 <input
                   type="number"
+                  disabled={combatModeAvailable && combatAction !== 'none'}
                   value={dndDc}
                   onChange={(e) => setDndDc(e.target.value)}
                   placeholder="ex: 12"
@@ -654,6 +700,7 @@ export function DiceRollerPanel({
               <div>
                 <label className="text-[11px] text-slate-400">Fórmula Livre</label>
                 <input
+                  disabled={combatModeAvailable && combatAction !== 'none'}
                   value={dndFormula}
                   onChange={(e) => setDndFormula(e.target.value)}
                   placeholder="2d6+3"
@@ -663,9 +710,12 @@ export function DiceRollerPanel({
             </div>
 
             <div className="flex items-center justify-between rounded-lg bg-[#0b0f18] px-3 py-2 text-xs">
-              <span className="text-slate-400">Modificador Total:</span>
+              <span className="flex flex-col text-slate-400">
+                Modificador Total:
+                {dndTotalMod && <LiteDnDModifierBreakdown modifier={dndTotalMod} />}
+              </span>
               <span className="font-mono font-bold text-amber-400">
-                {dndTotalMod >= 0 ? `+${dndTotalMod}` : dndTotalMod}
+                {dndTotalMod && (dndTotalMod.total >= 0 ? `+${dndTotalMod.total}` : dndTotalMod.total)}
               </span>
             </div>
           </div>
@@ -956,6 +1006,10 @@ export function DiceRollerPanel({
               />
             )}
 
+            {stagedRoll.system === 'lite_dnd' && player.system === 'lite_dnd' && (
+              <LiteDnDCombatPreview roll={stagedRoll} player={player} engaged={engagedTrackers} alive={aliveTrackers} />
+            )}
+
             {/* Pre-commit Combat Resolution Preview — Zero enemy rolls happen until Confirm! */}
             {stagedRoll.system === 'hero_world_yze' &&
               ((stagedRoll.combatAction && stagedRoll.combatAction !== 'none') || stagedRoll.triggerEnemyCounterAttack) && (() => {
@@ -1038,8 +1092,7 @@ export function DiceRollerPanel({
                 onClick={() => handleCommit(false)}
                 className="w-full rounded-lg border border-slate-700 bg-slate-800/60 px-3 py-1.5 text-xs text-slate-300 transition hover:bg-slate-800 disabled:opacity-50"
               >
-                {stagedRoll.system === 'hero_world_yze' &&
-                ((stagedRoll.combatAction && stagedRoll.combatAction !== 'none') || stagedRoll.triggerEnemyCounterAttack)
+                {((stagedRoll.combatAction && stagedRoll.combatAction !== 'none') || stagedRoll.triggerEnemyCounterAttack)
                   ? 'Registrar Stats e Escrever Minha Narração'
                   : 'Apenas Registrar no Log (Sem Narrar)'}
               </button>
@@ -1095,7 +1148,7 @@ function LiteDnDResultCard({ result }: { result: LiteDnDRollResult }) {
               : 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
           }`}
         >
-          vs CD {result.dc} → {result.success ? 'SUCESSO' : 'FALHA'}
+          vs {result.combatAction === 'attack' ? 'CA' : 'CD'} {result.dc} → {result.success ? 'SUCESSO' : 'FALHA'}
           {result.isCriticalSuccess && ' (CRÍTICO NATURAL 20!)'}
           {result.isCriticalFailure && ' (FALHA CRÍTICA 1!)'}
         </div>

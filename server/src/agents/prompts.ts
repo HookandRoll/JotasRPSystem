@@ -208,6 +208,7 @@ export function buildNarratorSystemPrompt(
       : [
           `SISTEMA: ${ruleSystem?.name ?? 'RPG Clássico (LiteDnD)'}.`,
           `- Testes usam 1d20 + modificador de Atributo (${attrList}) / Perícia contra uma CD (Dificuldade).`,
+          `- Em combate, o ataque do jogador rola contra a CA do alvo; o servidor calcula dano, PV e os ataques dos inimigos. Nunca invente valores de dano ou de PV.`,
           ruleSystem?.promptGuidance ? `- Diretriz do Sistema: ${ruleSystem.promptGuidance}` : '',
         ]
           .filter(Boolean)
@@ -217,6 +218,19 @@ export function buildNarratorSystemPrompt(
     meta.system === 'hero_world_yze'
       ? `{"reason":"Saltar entre os telhados sob chuva","stakes":"Se falhar, sofre impacto brutal no beco e perde o rastro","attribute":"Agilidade","skill":"Atletismo","suggestedPowerName":"Pulso Cinético","suggestedGearDice":2,"modifier":0}`
       : `{"reason":"Aparar o golpe brutal antes que quebre sua guarda","stakes":"Se falhar, sofre dano severo e perde terreno","attribute":"DES","skill":"Atletismo","dc":14,"advantage":"normal"}`;
+
+  const combatBoardLines: string[] =
+    meta.system === 'hero_world_yze'
+      ? [
+        `<COMBAT_UPDATE>{"targets":[{"name":"Sentinela Mark III","threatLevel":5,"constitution":6,"addSuccesses":0,"notes":"Blindagem intacta"}]}</COMBAT_UPDATE>`,
+        `- Use o nome exato do NPC ou do Bestiário listado no contexto quando existir (o servidor calcula automaticamente o total de sucessos necessários pelo Threat Tier + Constituição).`,
+        `- Deixe "addSuccesses": 0 quando o inimigo acabou de entrar em cena; após uma rolagem ofensiva confirmada do jogador SEM resolução automática do servidor, use "addSuccesses" igual ao total de sucessos confirmados aplicados àquele alvo (ou inclua "source":"ally" com 1..3 para acertos confirmados de aliados, e "areaAttack":true apenas para ataques em área). Quando <INTERNAL_STATE> informar [RESOLUÇÃO DE COMBATE CALCULADA PELO SERVIDOR], o servidor JÁ atualizou o placar, contra-ataque inimigo, HP, Constituição e Stress — NÃO repita "addSuccesses" do jogador em <COMBAT_UPDATE> (use a tag apenas para reforços novos, notas táticas, acertos de aliados com "source":"ally" ou <COMBAT_UPDATE>{"clear":true}</COMBAT_UPDATE> ao encerrar a luta).`,
+        ]
+      : [
+          `<COMBAT_UPDATE>{"targets":[{"name":"Capitão Mercenário","threatLevel":3,"addDamage":0,"notes":"Escudo erguido"}]}</COMBAT_UPDATE>`,
+          `- Use o nome exato do NPC ou do Bestiário listado no contexto quando existir (o servidor calcula CA, PV e ataque pelo Threat Tier).`,
+          `- Deixe "addDamage": 0 quando o inimigo acabou de entrar em cena. Para acertos confirmados de aliados, use "source":"ally" com "addDamage" de 1 a 20. Quando <INTERNAL_STATE> informar [RESOLUÇÃO DE COMBATE CALCULADA PELO SERVIDOR], o servidor JÁ aplicou o dano do jogador, os ataques inimigos e os PV: NÃO repita esse dano em <COMBAT_UPDATE> (use a tag apenas para reforços novos, notas táticas, acertos de aliados ou <COMBAT_UPDATE>{"clear":true}</COMBAT_UPDATE> ao encerrar a luta).`,
+        ];
 
   const noPunchesBlock = meta.noPullingPunches
     ? [
@@ -295,9 +309,7 @@ export function buildNarratorSystemPrompt(
     `=== PROTOCOLO DE PLACAR DE COMBATE (OPCIONAL — APENAS QUANDO HOUVER LUTA/TREINO/SIMULAÇÃO) ===`,
     `- Em cenas normais de conversa sem inimigos ativos, NÃO emita <COMBAT_UPDATE>.`,
     `- Quando começar um combate, treino de luta ou simulação hostil (ou entrar reforço / aliado acertar um golpe confirmado / luta terminar), adicione uma única tag silenciosa no final (junto a <SCENE_STATE>):`,
-    `<COMBAT_UPDATE>{"targets":[{"name":"Sentinela Mark III","threatLevel":5,"constitution":6,"addSuccesses":0,"notes":"Blindagem intacta"}]}</COMBAT_UPDATE>`,
-    `- Use o nome exato do NPC ou do Bestiário listado no contexto quando existir (o servidor calcula automaticamente o total de sucessos necessários pelo Threat Tier + Constituição).`,
-    `- Deixe "addSuccesses": 0 quando o inimigo acabou de entrar em cena; após uma rolagem ofensiva confirmada do jogador SEM resolução automática do servidor, use "addSuccesses" igual ao total de sucessos confirmados aplicados àquele alvo (ou inclua "source":"ally" com 1..3 para acertos confirmados de aliados, e "areaAttack":true apenas para ataques em área). Quando <INTERNAL_STATE> informar [RESOLUÇÃO DE COMBATE CALCULADA PELO SERVIDOR], o servidor JÁ atualizou o placar, contra-ataque inimigo, HP, Constituição e Stress — NÃO repita "addSuccesses" do jogador em <COMBAT_UPDATE> (use a tag apenas para reforços novos, notas táticas, acertos de aliados com "source":"ally" ou <COMBAT_UPDATE>{"clear":true}</COMBAT_UPDATE> ao encerrar a luta).`,
+    ...combatBoardLines,
     ``,
     `=== PROTOCOLO DO DICE ROLLER INTEGRADO ===`,
     rulesText,

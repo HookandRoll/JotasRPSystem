@@ -142,7 +142,7 @@ export const CombatTargetTrackerSchema = z.object({
   threatLevel: z.number().int().min(1).max(10).default(3),
   constitution: z.number().int().min(1).max(10).optional(),
   currentSuccesses: z.number().int().min(0).default(0),
-  requiredSuccesses: z.number().int().min(1).max(50).default(2),
+  requiredSuccesses: z.number().int().min(1).max(999).default(2),
   status: z.enum(['active', 'staggered', 'defeated', 'retreated']).default('active'),
   engaged: z.boolean().optional(),
   conditions: z.array(z.string()).optional(),

@@ -1581,7 +1581,7 @@ export function createApp(store: FileMemoryStore) {
       const campaignId = getParam(req, 'id');
       const data = z
         .object({
-          playerCombatHp: z.number().int().min(0).max(200).nullable().optional(),
+          playerCombatHp: z.number().int().min(0).max(999).nullable().optional(),
           combatAdvantageDice: z.number().int().min(0).max(6).nullable().optional(),
         })
         .parse(req.body);
@@ -1591,7 +1591,11 @@ export function createApp(store: FileMemoryStore) {
         if (!s || !a || !e) throw new Error('Nenhum episódio ativo.');
         const ep = await store.getEpisode(campaignId, s, a, e);
         const nextEp = { ...ep };
-        if (data.playerCombatHp !== undefined) {
+        const player = await store.getPlayer(campaignId);
+        if (player.system === 'lite_dnd' && data.playerCombatHp !== undefined) {
+          const current = Math.min(player.hp.max, data.playerCombatHp ?? player.hp.max);
+          await store.savePlayer(campaignId, { ...player, hp: { ...player.hp, current } });
+        } else if (data.playerCombatHp !== undefined) {
           nextEp.playerCombatHp = data.playerCombatHp === null ? undefined : data.playerCombatHp;
         }
         if (data.combatAdvantageDice !== undefined) {

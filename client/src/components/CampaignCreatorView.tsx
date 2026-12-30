@@ -53,6 +53,7 @@ import {
   type ThreatTier,
   type WorldHistoryEvent,
 } from '@rps/shared';
+import { LiteDnDSheetFields } from './LiteDnDSheetFields';
 import { api, type CampaignSnapshot } from '../api';
 
 interface CampaignCreatorViewProps {
@@ -1406,6 +1407,10 @@ export function CampaignCreatorView({
                   />
                 </div>
               </div>
+
+              {playerSheet.system === 'lite_dnd' && (
+                <LiteDnDSheetFields sheet={playerSheet} onChange={setPlayerSheet} isNewCharacter />
+              )}
 
               {/* Dynamic Attributes */}
               <div className="space-y-2">

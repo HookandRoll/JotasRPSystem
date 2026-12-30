@@ -5,7 +5,8 @@ import {
   getYzeAttributeUpgradeCost,
   getYzePowerUpgradeCost,
   getYzeSkillUpgradeCost,
-  liteDnDModifier,
+  liteDnDHpGainPerLevel,
+  liteDnDProficiencyForLevel,
   resolveProgressionMode,
   type AgentModelConfig,
   type PlayerSheet,
@@ -290,10 +291,10 @@ export function spendPlayerXp(
     }
     const nextLevel = next.level + 1;
     const conScore = next.attributes['CON'] ?? 10;
-    const hpGain = action.hpGain ?? Math.max(4, 6 + liteDnDModifier(conScore));
+    const hpGain = action.hpGain ?? liteDnDHpGainPerLevel(conScore);
     next.level = nextLevel;
     next.hp = { current: next.hp.current + hpGain, max: next.hp.max + hpGain };
-    next.proficiencyBonus = 2 + Math.floor((nextLevel - 1) / 4);
+    next.proficiencyBonus = liteDnDProficiencyForLevel(nextLevel);
 
     const entry: XpAwardEntry = {
       id: `lvl_${nextLevel}_${crypto.randomUUID().slice(0, 6)}`,
