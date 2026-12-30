@@ -41,6 +41,7 @@ import {
 import { api, type CampaignSnapshot, type ContextPackResponse } from '../api';
 import { CombatSidebarPanel } from './CombatSidebarPanel';
 import { DiceRollerPanel } from './DiceRollerPanel';
+import { LiteDnDCombatCard } from './LiteDnDCombat';
 
 interface PlayViewProps {
   snapshot: CampaignSnapshot;
@@ -619,6 +620,11 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
       }
 
       if (entry.role === 'roll_result') {
+        if (entry.rollResult?.system === 'lite_dnd' && entry.rollResult.combatResolution) {
+          return (
+            <LiteDnDCombatCard key={entry.id} roll={entry.rollResult} combat={entry.rollResult.combatResolution} />
+          );
+        }
         const yzeCombat =
           entry.rollResult?.system === 'hero_world_yze' ? entry.rollResult.combatResolution : undefined;
         if (yzeCombat && entry.rollResult?.system === 'hero_world_yze') {
@@ -1345,10 +1351,7 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
       );
       setStreamingText('');
       applyTurn(res.update);
-      if (
-        res.rollEntry.rollResult?.system === 'hero_world_yze' &&
-        res.rollEntry.rollResult.combatResolution
-      ) {
+      if (res.rollEntry.rollResult?.combatResolution) {
         await onRefresh();
       }
     } catch (err) {
@@ -2380,11 +2383,13 @@ export function PlayView({ snapshot, onRefresh, onTurn, onGoToSeasons }: PlayVie
             : (aliveTrackers[0]?.id ?? null);
         const yzeHpSpec =
           snapshot.player.system === 'hero_world_yze' ? computeYzeCombatMaxHp(snapshot.player) : null;
-        const maxCombatHp = yzeHpSpec?.maxHp ?? 12;
-        const curCombatHp =
-          activeInfo.episode.playerCombatHp !== undefined
-            ? Math.min(maxCombatHp, Math.max(0, activeInfo.episode.playerCombatHp))
-            : maxCombatHp;
+        const sheetHp = snapshot.player.system === 'lite_dnd' ? snapshot.player.hp : null;
+        const maxCombatHp = yzeHpSpec?.maxHp ?? sheetHp?.max ?? 12;
+        const curCombatHp = sheetHp
+          ? Math.max(0, sheetHp.current)
+          : activeInfo.episode.playerCombatHp !== undefined
+              ? Math.min(maxCombatHp, Math.max(0, activeInfo.episode.playerCombatHp))
+              : maxCombatHp;
 
         return (
           <aside className="flex h-full flex-col border-l border-slate-800/80 bg-[#0f131d] w-full lg:w-[390px] shrink-0 overflow-hidden">

@@ -14,7 +14,9 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
-  computeRequiredSuccesses,
+  computeTrackerCapacity,
+  formatDiceSpec,
+  getLiteDnDEnemyStats,
   computeYzeCombatMaxHp,
   resolveThreatLevel,
   type BestiaryEntry,
@@ -24,6 +26,7 @@ import {
   type SceneMode,
 } from '@rps/shared';
 import { api } from '../api';
+import { remainingHp } from './LiteDnDCombat';
 
 interface CombatSidebarPanelProps {
   campaignId: string;
@@ -69,9 +72,11 @@ export function CombatSidebarPanel({
 
   const isYze = player.system === 'hero_world_yze';
   const hpSpec = isYze ? computeYzeCombatMaxHp(player) : null;
-  const maxHp = hpSpec?.maxHp ?? 12;
-  const currentHp =
-    playerCombatHp !== undefined ? Math.min(maxHp, Math.max(0, playerCombatHp)) : maxHp;
+  const sheetHp = player.system === 'lite_dnd' ? player.hp : null;
+  const maxHp = hpSpec?.maxHp ?? sheetHp?.max ?? 12;
+  const currentHp = sheetHp
+    ? Math.max(0, sheetHp.current)
+    : playerCombatHp !== undefined ? Math.min(maxHp, Math.max(0, playerCombatHp)) : maxHp;
   const hpPct = Math.min(100, Math.round((currentHp / Math.max(1, maxHp)) * 100));
   const conAttr = isYze && hpSpec ? player.attributes[hpSpec.constitutionKey] : undefined;
 
@@ -105,7 +110,8 @@ export function CombatSidebarPanel({
   function updateDelta(id: string, delta: number) {
     const next = trackers.map((t) => {
       if (t.id !== id) return t;
-      const currentSuccesses = Math.max(0, t.currentSuccesses + delta);
+      const moved = Math.max(0, t.currentSuccesses + delta);
+      const currentSuccesses = isYze ? moved : Math.min(t.requiredSuccesses, moved);
       const status: CombatTargetTracker['status'] =
         currentSuccesses >= t.requiredSuccesses
           ? 'defeated'
@@ -160,7 +166,7 @@ export function CombatSidebarPanel({
     }
 
     if (!name) return;
-    const requiredSuccesses = computeRequiredSuccesses(threatLevel, constitution);
+    const requiredSuccesses = computeTrackerCapacity(player.system, threatLevel, constitution);
     const newTarget: CombatTargetTracker = {
       id: `cmb_${Date.now().toString(36)}`,
       characterId,
@@ -243,22 +249,22 @@ export function CombatSidebarPanel({
 
       {showBody && (
         <div className="max-h-[38vh] overflow-y-auto px-3 py-2.5 space-y-2.5">
-          {/* Protagonist Combat Vitality Bar (YZE) */}
-          {isYze && hpSpec && (
+          {/* Protagonist Combat Vitality Bar */}
+          {(hpSpec || sheetHp) && (
             <div className="rounded-lg border border-slate-800 bg-[#0b0f18] p-2 space-y-1.5">
               <div className="flex items-center justify-between gap-2 text-[11px]">
                 <div
                   className="flex items-center gap-1.5 font-semibold text-slate-200"
-                  title={`Vida Total = 2×${hpSpec.constitutionKey} (${hpSpec.constitutionMax}) + ${hpSpec.secondAttrKey} (${hpSpec.secondAttrMax}) + 2×Vigor (${hpSpec.vigorSkill}) = ${maxHp} HP. Se zerar (0 HP), você morre ou fica incapacitado!`}
+                  title={!hpSpec ? 'PV da ficha do protagonista. Com 0 PV ele fica incapacitado.' : `Vida Total = 2×${hpSpec.constitutionKey} (${hpSpec.constitutionMax}) + ${hpSpec.secondAttrKey} (${hpSpec.secondAttrMax}) + 2×Vigor (${hpSpec.vigorSkill}) = ${maxHp} HP. Se zerar (0 HP), você morre ou fica incapacitado!`}
                 >
                   <Heart className={`h-3.5 w-3.5 ${hpPct <= 25 ? 'text-rose-400' : hpPct <= 50 ? 'text-amber-400' : 'text-emerald-400'}`} />
-                  <span>HP Combate</span>
+                  <span>{hpSpec ? 'HP Combate' : 'PV'}</span>
                   <strong className="font-mono text-white">
                     {currentHp}/{maxHp}
                   </strong>
                 </div>
                 <div className="flex items-center gap-1 font-mono text-[10px]">
-                  {conAttr && (
+                  {conAttr && hpSpec && (
                     <span
                       className={`rounded px-1.5 py-0.5 font-bold ${
                         conAttr.current <= 1
@@ -273,7 +279,7 @@ export function CombatSidebarPanel({
                     </span>
                   )}
                   <span className="rounded bg-rose-500/15 px-1.5 py-0.5 text-rose-300">
-                    STR {player.stress}
+                    {player.system === 'lite_dnd' ? `CA ${player.ac}` : `STR ${player.stress}`}
                   </span>
                 </div>
               </div>
@@ -289,8 +295,8 @@ export function CombatSidebarPanel({
 
               <div className="flex flex-wrap items-center justify-between gap-1 text-[10px]">
                 <span className="text-slate-400 font-mono">
-                  2×{hpSpec.constitutionMax}+{hpSpec.secondAttrMax}+2×{hpSpec.vigorSkill}={maxHp}
-                  {engagedCount > 0 ? ` · ${engagedCount} contra-atacando` : ''}
+                  {hpSpec && `2×${hpSpec.constitutionMax}+${hpSpec.secondAttrMax}+2×${hpSpec.vigorSkill}=${maxHp}`}
+                  {engagedCount > 0 ? `${hpSpec ? ' · ' : ''}${engagedCount} contra-atacando` : ''}
                 </span>
                 <div className="flex items-center gap-1">
                   <button
@@ -406,7 +412,7 @@ export function CombatSidebarPanel({
                       className="w-10 rounded border border-slate-700 bg-[#090d16] px-1 py-0.5 text-center font-mono text-rose-300"
                     />
                   </label>
-                  <label className="flex items-center gap-1 text-[10px] text-slate-300">
+                  {isYze && <label className="flex items-center gap-1 text-[10px] text-slate-300">
                     CON
                     <input
                       type="number"
@@ -416,9 +422,11 @@ export function CombatSidebarPanel({
                       onChange={(e) => setCustomCon(Math.max(1, Math.min(10, Number(e.target.value) || 1)))}
                       className="w-10 rounded border border-slate-700 bg-[#090d16] px-1 py-0.5 text-center font-mono text-amber-300"
                     />
-                  </label>
+                  </label>}
                   <span className="font-mono text-[10px] text-slate-400">
-                    = {computeRequiredSuccesses(customTier, customCon)} suc.
+                    {isYze
+                      ? `= ${computeTrackerCapacity(player.system, customTier, customCon)} suc.`
+                      : `CA ${getLiteDnDEnemyStats(customTier).ac} · ${getLiteDnDEnemyStats(customTier).hp} PV`}
                   </span>
                 </div>
                 <button
@@ -451,6 +459,10 @@ export function CombatSidebarPanel({
                 const staggered = !defeated && (t.status === 'staggered' || pct >= 50);
                 const isSelected = selectedTargetId === t.id && !defeated;
                 const isEngaged = t.engaged !== false;
+                const enemyStats = getLiteDnDEnemyStats(t.threatLevel);
+                const counterLabel = isYze
+                  ? `${t.threatLevel + 2}d6`
+                  : `+${enemyStats.attackBonus} · ${formatDiceSpec(enemyStats.damage)}`;
 
                 return (
                   <div
@@ -484,7 +496,7 @@ export function CombatSidebarPanel({
                         <div className="flex flex-wrap items-center gap-1 text-[10px]">
                           <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-rose-300">
                             T{t.threatLevel}
-                            {t.constitution ? ` · CON ${t.constitution}` : ''}
+                            {isYze ? (t.constitution ? ` · CON ${t.constitution}` : '') : ` · CA ${enemyStats.ac}`}
                           </span>
                           <span
                             className={`rounded px-1.5 py-0.5 font-bold uppercase text-[9px] ${
@@ -508,8 +520,8 @@ export function CombatSidebarPanel({
                             onClick={() => toggleEngaged(t.id)}
                             title={
                               isEngaged
-                                ? `Contra-ataque LIGADO: rola ${t.threatLevel + 2}d6 (Tier ${t.threatLevel} + 2) ao confirmar sua ação. Clique para pausar.`
-                                : `Contra-ataque PAUSADO neste turno. Clique para reativar (${t.threatLevel + 2}d6).`
+                                ? `Contra-ataque LIGADO: rola ${counterLabel} ao confirmar sua ação. Clique para pausar.`
+                                : `Contra-ataque PAUSADO neste turno. Clique para reativar (${counterLabel}).`
                             }
                             className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-semibold transition ${
                               isEngaged
@@ -520,7 +532,7 @@ export function CombatSidebarPanel({
                             {isEngaged ? (
                               <>
                                 <Flame className="h-2.5 w-2.5 text-orange-400" />
-                                {t.threatLevel + 2}d6
+                                {counterLabel}
                               </>
                             ) : (
                               <>
@@ -572,9 +584,9 @@ export function CombatSidebarPanel({
                     <div className="space-y-1">
                       <div className="flex items-center justify-between font-mono text-[10px]">
                         <span className="text-slate-300">
-                          Sucessos:{' '}
+                          {isYze ? 'Sucessos' : 'PV'}:{' '}
                           <strong className={defeated ? 'text-emerald-300' : 'text-amber-300'}>
-                            {t.currentSuccesses}/{t.requiredSuccesses}
+                            {isYze ? t.currentSuccesses : remainingHp(t)}/{t.requiredSuccesses}
                           </strong>
                         </span>
                         <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
@@ -584,7 +596,7 @@ export function CombatSidebarPanel({
                             onClick={() => updateDelta(t.id, -1)}
                             className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-300 hover:bg-slate-700 disabled:opacity-35"
                           >
-                            -1
+                            {isYze ? '-1' : '+1'}
                           </button>
                           <button
                             type="button"
@@ -592,15 +604,15 @@ export function CombatSidebarPanel({
                             onClick={() => updateDelta(t.id, 1)}
                             className="rounded bg-rose-600/80 px-1.5 py-0.5 font-semibold text-white hover:bg-rose-500 disabled:opacity-40"
                           >
-                            +1
+                            {isYze ? '+1' : '-1'}
                           </button>
                           <button
                             type="button"
                             disabled={busy || disabled}
-                            onClick={() => updateDelta(t.id, 2)}
+                            onClick={() => updateDelta(t.id, isYze ? 2 : 5)}
                             className="rounded bg-rose-600/80 px-1.5 py-0.5 font-semibold text-white hover:bg-rose-500 disabled:opacity-40"
                           >
-                            +2
+                            {isYze ? '+2' : '-5'}
                           </button>
                         </div>
                       </div>
@@ -609,7 +621,7 @@ export function CombatSidebarPanel({
                           className={`h-full rounded-full transition-all ${
                             defeated ? 'bg-emerald-400' : staggered ? 'bg-amber-400' : 'bg-rose-500'
                           }`}
-                          style={{ width: `${pct}%` }}
+                          style={{ width: `${isYze ? pct : 100 - pct}%` }}
                         />
                       </div>
                     </div>
