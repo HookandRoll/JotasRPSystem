@@ -55,6 +55,7 @@ export const LiteDnDPlayerSheetSchema = z.object({
     CAR: 11,
   }),
   proficiencyBonus: z.number().int().default(2),
+  weaponDamage: z.string().regex(/^[1-9]\d?d[1-9]\d{0,2}([+-]\d{1,3})?$/).default('1d8'),
   skills: z.record(z.string(), z.number().int()).default({
     Atletismo: 2,
     Furtividade: 1,
@@ -167,6 +168,57 @@ export const RollRequestSchema = z.object({
 });
 export type RollRequest = z.infer<typeof RollRequestSchema>;
 
+export const CombatActionKindSchema = z.enum(['none', 'attack', 'heal', 'defend']);
+export type CombatActionKind = z.infer<typeof CombatActionKindSchema>;
+
+export const LiteDnDTargetHitSchema = z.object({
+  targetId: z.string(),
+  targetName: z.string(),
+  ac: z.number().int().min(1),
+  hit: z.boolean(),
+  damage: z.number().int().min(0),
+  hpBefore: z.number().int().min(0),
+  hpAfter: z.number().int().min(0),
+  hpMax: z.number().int().min(1),
+  newStatus: z.enum(['active', 'staggered', 'defeated', 'retreated']),
+  defeatedNow: z.boolean(),
+});
+export type LiteDnDTargetHit = z.infer<typeof LiteDnDTargetHitSchema>;
+
+export const LiteDnDEnemyAttackSchema = z.object({
+  targetId: z.string(),
+  targetName: z.string(),
+  threatLevel: z.number().int().min(1).max(10),
+  d20: z.number().int().min(1).max(20),
+  attackBonus: z.number().int(),
+  total: z.number().int(),
+  hit: z.boolean(),
+  critical: z.boolean(),
+  damageFormula: z.string(),
+  damageDice: z.array(z.number().int().min(1)),
+  damage: z.number().int().min(0),
+});
+export type LiteDnDEnemyAttack = z.infer<typeof LiteDnDEnemyAttackSchema>;
+
+export const LiteDnDCombatResolutionSchema = z.object({
+  action: CombatActionKindSchema,
+  areaAttack: z.boolean(),
+  critical: z.boolean(),
+  effectFormula: z.string().optional(),
+  effectDice: z.array(z.number().int().min(1)),
+  targetHits: z.array(LiteDnDTargetHitSchema),
+  healedHp: z.number().int().min(0),
+  playerAc: z.number().int().min(1),
+  effectiveAc: z.number().int().min(1),
+  enemyAttacks: z.array(LiteDnDEnemyAttackSchema),
+  damageTaken: z.number().int().min(0),
+  playerHpBefore: z.number().int().min(0),
+  playerHpAfter: z.number().int().min(0),
+  playerMaxHp: z.number().int().min(1),
+  playerDown: z.boolean(),
+});
+export type LiteDnDCombatResolution = z.infer<typeof LiteDnDCombatResolutionSchema>;
+
 export const LiteDnDRollInputSchema = z.object({
   system: z.literal('lite_dnd'),
   reason: z.string().min(1),
@@ -177,6 +229,11 @@ export const LiteDnDRollInputSchema = z.object({
   dc: z.number().int().min(1).max(40).optional(),
   formula: z.string().optional(), // optional free-form e.g. "2d6+3"
   requestId: z.string().optional(),
+  combatAction: CombatActionKindSchema.optional(),
+  targetId: z.string().min(1).optional(),
+  targetName: z.string().max(120).optional(),
+  areaAttack: z.boolean().optional(),
+  triggerEnemyCounterAttack: z.boolean().optional(),
 });
 export type LiteDnDRollInput = z.infer<typeof LiteDnDRollInputSchema>;
 
@@ -197,6 +254,12 @@ export const LiteDnDRollResultSchema = z.object({
   isCriticalSuccess: z.boolean(),
   isCriticalFailure: z.boolean(),
   requestId: z.string().optional(),
+  combatAction: CombatActionKindSchema.optional(),
+  targetId: z.string().min(1).optional(),
+  targetName: z.string().max(120).optional(),
+  areaAttack: z.boolean().optional(),
+  triggerEnemyCounterAttack: z.boolean().optional(),
+  combatResolution: LiteDnDCombatResolutionSchema.optional(),
   timestamp: z.string(),
 });
 export type LiteDnDRollResult = z.infer<typeof LiteDnDRollResultSchema>;
@@ -210,9 +273,6 @@ export const YZE_STUNT_OPTIONS = [
   'Informação / Detalhe Extra',
   'Recuperar Fôlego (-1 Stress)',
 ] as const;
-
-export const CombatActionKindSchema = z.enum(['none', 'attack', 'heal', 'defend']);
-export type CombatActionKind = z.infer<typeof CombatActionKindSchema>;
 
 export const EnemyCounterRollSchema = z.object({
   targetId: z.string(),
@@ -431,6 +491,7 @@ export function createPlayerSheetFromRuleSystem(
       ac: existing?.system === 'lite_dnd' ? existing.ac : 14,
       attributes,
       proficiencyBonus: existing?.system === 'lite_dnd' ? existing.proficiencyBonus : 2,
+      weaponDamage: existing?.system === 'lite_dnd' ? existing.weaponDamage : '1d8',
       skills,
       customResources,
       abilities: existing?.system === 'lite_dnd' ? existing.abilities : ['Golpe Preciso (1x por cena: +2 no ataque)'],

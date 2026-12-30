@@ -1,9 +1,37 @@
 import { z } from 'zod';
-import { LiteDnDRollInputSchema, YzeRollInputSchema, type RollResult } from '@rps/shared';
+import {
+  getLiteDnDEnemyStats,
+  LITE_DND_HEAL_DC,
+  LiteDnDRollInputSchema,
+  YzeRollInputSchema,
+  type CombatTargetTracker,
+  type LiteDnDRollInput,
+  type RollResult,
+} from '@rps/shared';
 import type { FileMemoryStore } from '../storage/fileStore.js';
 import { rollLiteDnD, rollYze, pushYzeRoll } from './diceEngine.js';
 
 const inputSchema = z.discriminatedUnion('system', [LiteDnDRollInputSchema, YzeRollInputSchema]);
+
+function prepareLiteDnDCombatInput(input: LiteDnDRollInput, trackers: CombatTargetTracker[]): LiteDnDRollInput {
+  const action = input.combatAction ?? 'none';
+  if (action === 'none') return input;
+  const combatInput: LiteDnDRollInput = { ...input, formula: undefined };
+  if (action === 'heal') return { ...combatInput, dc: input.dc ?? LITE_DND_HEAL_DC };
+  if (action === 'defend') return { ...combatInput, dc: undefined };
+  const alive = trackers.filter((t) => t.status !== 'defeated' && t.status !== 'retreated');
+  if (input.areaAttack && alive.length > 0) {
+    return { ...combatInput, dc: undefined, targetId: undefined, targetName: undefined };
+  }
+  const target = input.targetId ? alive.find((t) => t.id === input.targetId) : alive[0];
+  if (!target) throw new Error('Escolha um inimigo ativo do placar para atacar.');
+  return {
+    ...combatInput,
+    dc: getLiteDnDEnemyStats(target.threatLevel).ac,
+    targetId: target.id,
+    targetName: target.name,
+  };
+}
 
 export class RollSession {
   constructor(private store: FileMemoryStore) {}
@@ -59,6 +87,9 @@ export class RollSession {
           ...(clampedAdv > 0 ? { advantageDiceUsed: clampedAdv } : { advantageDiceUsed: undefined }),
           ...(matchedTarget && !input.targetName ? { targetName: matchedTarget.name } : {}),
         };
+      }
+      if (input.system === 'lite_dnd') {
+        normalizedInput = prepareLiteDnDCombatInput(input, episode.combatTrackers ?? []);
       }
       const result = normalizedInput.system === 'lite_dnd' ? rollLiteDnD(normalizedInput) : rollYze(normalizedInput);
       await this.store.saveEpisode(id, { ...episode, stagedRoll: result });

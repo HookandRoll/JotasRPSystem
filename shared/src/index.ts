@@ -2,6 +2,7 @@ export * from './settings.js';
 export * from './ruleSystems.js';
 export * from './rules.js';
 export * from './world.js';
+export * from './liteDnDCombat.js';
 export * from './characterTemplates.js';
 export * from './locationTemplates.js';
 export * from './campaign.js';

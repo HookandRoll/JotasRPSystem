@@ -25,6 +25,7 @@ import {
   clampAttachment,
   createDefaultPlayerSheet,
   createPlayerSheetFromRuleSystem,
+  computeTrackerCapacity,
   type AppSettings,
   type CampaignSnapshot,
   type CampaignMeta,
@@ -482,7 +483,20 @@ export class FileMemoryStore {
     if (meta.activeSeasonId && meta.activeArcId && meta.activeEpisodeId) {
       const ep = await this.getEpisode(campaignId, meta.activeSeasonId, meta.activeArcId, meta.activeEpisodeId);
       if (ep.stagedRoll) throw new Error('Confirme ou descarte a rolagem antes de trocar de sistema.');
-      if (ep.pendingRollRequest) await this.saveEpisode(campaignId, { ...ep, pendingRollRequest: null });
+      const combatTrackers =
+        next.system === player.system
+          ? ep.combatTrackers
+          : ep.combatTrackers?.map((t) => {
+              const capacity = computeTrackerCapacity(next.system, t.threatLevel, t.constitution);
+              return {
+                ...t,
+                currentSuccesses: Math.round((Math.min(t.currentSuccesses, t.requiredSuccesses) / t.requiredSuccesses) * capacity),
+                requiredSuccesses: capacity,
+              };
+            });
+      if (ep.pendingRollRequest || combatTrackers?.length) {
+        await this.saveEpisode(campaignId, { ...ep, combatTrackers, pendingRollRequest: null });
+      }
     }
     await this.savePlayer(campaignId, next);
     await this.saveCampaignMeta(meta);
