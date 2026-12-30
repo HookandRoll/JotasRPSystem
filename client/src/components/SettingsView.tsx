@@ -51,12 +51,20 @@ const AGENT_META: Record<
   },
 };
 
+type CliName = 'agy' | 'codex' | 'claude';
+
+const CLI_PROVIDERS: Partial<Record<AgentModelConfig['provider'], { name: CliName; envVar: string }>> = {
+  agy_cli: { name: 'agy', envVar: 'RPS_AGY_PATH' },
+  codex_cli: { name: 'codex', envVar: 'RPS_CODEX_PATH' },
+  claude_cli: { name: 'claude', envVar: 'RPS_CLAUDE_PATH' },
+};
+
 export function SettingsView({ settings, onSaved }: SettingsViewProps) {
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [saveError, setSaveError] = useState('');
   const [saving, setSaving] = useState(false);
   const [savedToast, setSavedToast] = useState(false);
-  const [cliAvailability, setCliAvailability] = useState<{ agy: boolean; codex: boolean } | null>(null);
+  const [cliAvailability, setCliAvailability] = useState<Record<CliName, boolean> | null>(null);
   const [testResults, setTestResults] = useState<
     Partial<Record<AgentRole, { loading?: boolean; ok?: boolean; message?: string; latencyMs?: number }>>
   >({});
@@ -171,7 +179,7 @@ export function SettingsView({ settings, onSaved }: SettingsViewProps) {
 
         <div className="rounded-2xl border border-indigo-500/30 bg-indigo-500/10 p-4 text-xs text-indigo-100 leading-relaxed">
           <strong className="text-indigo-300">Setup Híbrido Recomendado:</strong> Use{' '}
-          <strong>Antigravity CLI (agy)</strong> ou <strong>Codex CLI (codex)</strong> nos agentes de planejamento/memória (
+          <strong>Antigravity CLI (agy)</strong>, <strong>Codex CLI (codex)</strong> ou <strong>Claude CLI (claude)</strong> nos agentes de planejamento/memória (
           <strong>GMD</strong>, <strong>SCM</strong>, <strong>Keeper</strong>) para aproveitar suas contas sem API extra, e rode um{' '}
           <strong>modelo local sem censura</strong> (Ollama / LM Studio / KoboldCpp) no <strong>Narrator</strong> para cenas{' '}
           <em>Sem Puxar Socos</em>.
@@ -181,6 +189,7 @@ export function SettingsView({ settings, onSaved }: SettingsViewProps) {
           {(['gmd', 'scm', 'keeper', 'narrator'] as AgentRole[]).map((role) => {
             const meta = AGENT_META[role];
             const cfg = draft.agents[role];
+            const cli = CLI_PROVIDERS[cfg.provider];
             const test = testResults[role];
             return (
               <div
@@ -232,6 +241,7 @@ export function SettingsView({ settings, onSaved }: SettingsViewProps) {
                       <option value="mock">Mock (Offline)</option>
                       <option value="agy_cli">Antigravity CLI (agy — headless)</option>
                       <option value="codex_cli">Codex CLI (codex — headless)</option>
+                      <option value="claude_cli">Claude CLI (claude — headless)</option>
                       <option value="openai_compatible">OpenAI-Compatible (Ollama/LM Studio/OpenRouter)</option>
                       <option value="gemini">Google Gemini (API Nativa)</option>
                       <option value="anthropic">Anthropic Claude (API Nativa)</option>
@@ -239,7 +249,7 @@ export function SettingsView({ settings, onSaved }: SettingsViewProps) {
                   </div>
                   <div>
                     <label className="text-[11px] text-slate-400">
-                      {cfg.provider === 'agy_cli' || cfg.provider === 'codex_cli'
+                      {cli
                         ? 'Modelo (vazio = padrão do CLI)'
                         : 'Modelo'}
                     </label>
@@ -248,7 +258,7 @@ export function SettingsView({ settings, onSaved }: SettingsViewProps) {
                       onChange={(e) => updateAgent(role, { model: e.target.value })}
                       className="mt-1 w-full rounded-lg border border-slate-700 bg-[#0b0f18] px-2.5 py-1.5 text-xs text-slate-100"
                       placeholder={
-                        cfg.provider === 'agy_cli' || cfg.provider === 'codex_cli'
+                        cli
                           ? '(opcional — usa padrão da CLI)'
                           : 'ex: google/gemini-2.5-flash'
                       }
@@ -256,20 +266,18 @@ export function SettingsView({ settings, onSaved }: SettingsViewProps) {
                   </div>
                 </div>
 
-                {(cfg.provider === 'agy_cli' || cfg.provider === 'codex_cli') && (() => {
-                  const isAgy = cfg.provider === 'agy_cli';
-                  const detected = cliAvailability ? (isAgy ? cliAvailability.agy : cliAvailability.codex) : null;
-                  const envVar = isAgy ? 'RPS_AGY_PATH' : 'RPS_CODEX_PATH';
+                {cli && (() => {
+                  const detected = cliAvailability ? cliAvailability[cli.name] : null;
                   return (
                     <div className="rounded-lg border border-slate-800 bg-[#0b0f18] p-2.5 text-xs space-y-1">
                       <div className="flex items-center gap-1.5">
                         {detected === true ? (
                           <span className="font-medium text-emerald-300">
-                            Executável {isAgy ? 'agy' : 'codex'} detectado no servidor.
+                            Executável {cli.name} detectado no servidor.
                           </span>
                         ) : detected === false ? (
                           <span className="font-medium text-amber-300">
-                            Executável {isAgy ? 'agy' : 'codex'} não encontrado no PATH/local padrão.
+                            Executável {cli.name} não encontrado no PATH/local padrão.
                           </span>
                         ) : (
                           <span className="text-slate-300">O servidor seleciona o executável automaticamente.</span>
@@ -277,13 +285,13 @@ export function SettingsView({ settings, onSaved }: SettingsViewProps) {
                       </div>
                       <p className="text-[11px] text-slate-400">
                         Por segurança, caminhos de CLI não são editáveis pela UI. Se estiver em outra pasta, defina{' '}
-                        <code className="rounded bg-slate-800 px-1 py-0.5 text-slate-200">{envVar}</code> no ambiente antes de subir o servidor.
+                        <code className="rounded bg-slate-800 px-1 py-0.5 text-slate-200">{cli.envVar}</code> no ambiente antes de subir o servidor.
                       </p>
                     </div>
                   );
                 })()}
 
-                {cfg.provider !== 'mock' && cfg.provider !== 'agy_cli' && cfg.provider !== 'codex_cli' && (
+                {cfg.provider !== 'mock' && !cli && (
                   <>
                     <div>
                       <label className="text-[11px] text-slate-400">Base URL / Endpoint</label>
@@ -316,7 +324,7 @@ export function SettingsView({ settings, onSaved }: SettingsViewProps) {
                 )}
 
                 {(() => {
-                  const isCliProvider = cfg.provider === 'agy_cli' || cfg.provider === 'codex_cli';
+                  const isCliProvider = Boolean(cli);
                   return (
                     <div className="space-y-1.5">
                       <div className={`grid grid-cols-2 gap-3 ${isCliProvider ? 'opacity-50' : ''}`}>

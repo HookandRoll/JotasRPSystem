@@ -137,7 +137,7 @@ export const api = {
       return res.json() as Promise<{
         ok: boolean;
         timestamp: string;
-        cliAvailability?: { agy: boolean; codex: boolean };
+        cliAvailability?: { agy: boolean; codex: boolean; claude: boolean };
       }>;
     }),
   getSettings: () => jsonReq<AppSettings>('/api/settings'),

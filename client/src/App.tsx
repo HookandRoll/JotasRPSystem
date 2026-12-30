@@ -219,7 +219,7 @@ export function App() {
               { id: 'vault', label: 'Cofre do Mundo', sub: 'Ficha, Elenco, Lore, Keeper', icon: Database },
               { id: 'creator', label: 'Campaign Creator', sub: 'Mundo, Links, Elenco, Seasons', icon: Wand2 },
               { id: 'systems', label: 'Sistemas de Regras', sub: 'Clonar / Estender / Trocar', icon: Sliders },
-              { id: 'settings', label: '4 Agentes (IA)', sub: 'AGY / Codex / Local / API', icon: Cpu },
+              { id: 'settings', label: '4 Agentes (IA)', sub: 'AGY / Codex / Claude / Local / API', icon: Cpu },
             ] as const
           ).map((item) => {
             const Icon = item.icon;

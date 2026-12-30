@@ -16,7 +16,7 @@ O projeto funciona na máquina do jogador. Use uma única instância do servidor
 O **RolePlayingSystem** é uma engine narrativa **local-first** (Web App + Backend local + persistência em disco) construída em TypeScript para campanhas longas de RPG assistidas por IA, projetada em torno de **6 pilares**:
 
 1. **Persistência local.** O servidor mantém arquivos JSON, JSONL, Markdown e imagens. A seção 3 descreve a recuperação das operações de jogo que alteram mais de um arquivo.
-2. **4 Agentes Especializados & Roteamento Híbrido de Modelos:** **GMD**, **SCM**, **Keeper** e **Narrator** são configuráveis independentemente — podendo misturar **Antigravity CLI (`agy`)**, **Codex CLI (`codex`)**, **modelos locais sem censura (Ollama / LM Studio / KoboldCpp)** e **APIs em nuvem (OpenRouter, OpenAI, Gemini, Anthropic)**.
+2. **4 Agentes Especializados & Roteamento Híbrido de Modelos:** **GMD**, **SCM**, **Keeper** e **Narrator** são configuráveis independentemente — podendo misturar **Antigravity CLI (`agy`)**, **Codex CLI (`codex`)**, **Claude CLI (`claude`)**, **modelos locais sem censura (Ollama / LM Studio / KoboldCpp)** e **APIs em nuvem (OpenRouter, OpenAI, Gemini, Anthropic)**.
 3. **Hierarquia Narrativa Estruturada:** `Campanha (sem End Goal) → Seasons (com End Goal + Plot Seeds do jogador) → Arcos (conectados ou independentes) → Episódios (com Tema Central + Timeframe estrito)`.
 4. **Contexto do narrador.** O servidor separa o plano do diretor dos dados da cena. O modo Sem Puxar Socos orienta o modelo a respeitar as consequências para todos os personagens.
 5. **Agência Absoluta do Jogador:** o Narrator nunca age, fala ou rola dados pelo protagonista; testes pausam o turno via `<ROLL_REQUEST>` e passam o controle ao **Dice Roller integrado** (incluindo **Push Roll** sob escolha exclusiva do jogador).
@@ -48,7 +48,7 @@ flowchart TB
         GMD["GMD (Seasons, Arcos, Reescrita, Rede)"]
     end
 
-    ROUTER["Hybrid LLM Router (agy_cli / codex_cli / Ollama / LM Studio / OpenRouter / Gemini / Anthropic / Mock)"]
+    ROUTER["Hybrid LLM Router (agy_cli / codex_cli / claude_cli / Ollama / LM Studio / OpenRouter / Gemini / Anthropic / Mock)"]
 
     USER <--> CLIENT
     CLIENT <-->|"REST + Proxy /api + SSE"| SERVER
@@ -129,6 +129,7 @@ Os recibos em `.rps/turns` e `.rps/closures` reconhecem reenvios do mesmo comand
 Cada agente (`gmd`, `scm`, `keeper`, `narrator`) pode apontar para um provedor distinto:
 - **`agy_cli`**: executa Antigravity CLI em modo headless (`agy -p ... --output-format text --disable-slash-commands`), detectando automaticamente `%LOCALAPPDATA%\agy\bin\agy.exe`.
 - **`codex_cli`**: executa Codex CLI em modo headless (`codex exec --ephemeral --skip-git-repo-check -s read-only -o <tmp> -`), detectando `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`.
+- **`claude_cli`**: executa Claude CLI em modo headless (`claude -p --output-format json --tools "" --safe-mode --no-session-persistence`, prompt via stdin), detectando `%USERPROFILE%\.local\bin\claude.exe`.
 - **`openai_compatible`**: cobre **Ollama**, **LM Studio**, **KoboldCpp** (ideais para rodar um modelo local sem censura no **Narrator**), **OpenRouter** e **OpenAI** — com streaming real via SSE.
 - **`gemini`** e **`anthropic`**: APIs nativas com suporte a JSON estruturado e retry automático em caso de erro de validação Zod.
 - **`mock`**: simulador offline completo para testar toda a engine sem consumir tokens.
@@ -272,11 +273,11 @@ npm run dev:client
 - `PORT` — porta do backend (padrão: `3001`)
 - `RPS_DATA_DIR` — caminho alternativo para a pasta de memória em disco (padrão: `d:\RolePlayingSystem\data`)
 
-- `RPS_AGY_PATH` e `RPS_CODEX_PATH` indicam executáveis administrados pelo servidor.
+- `RPS_AGY_PATH`, `RPS_CODEX_PATH` e `RPS_CLAUDE_PATH` indicam executáveis administrados pelo servidor.
 - `RPS_GMD_API_KEY`, `RPS_SCM_API_KEY`, `RPS_KEEPER_API_KEY` e `RPS_NARRATOR_API_KEY` fornecem credenciais por agente. Confira o destino salvo antes de configurar uma chave. O servidor usa a variável quando a chave local está vazia.
 
 ### Setup Híbrido Recomendado para Jogar
 1. Abra **4 Agentes (IA)** no menu lateral.
-2. Configure **GMD**, **SCM** e **Keeper** com **`Antigravity CLI (agy)`** ou **`Codex CLI (codex)`** (ou APIs em nuvem como OpenRouter/Gemini/Anthropic).
+2. Configure **GMD**, **SCM** e **Keeper** com **`Antigravity CLI (agy)`**, **`Codex CLI (codex)`** ou **`Claude CLI (claude)`** (ou APIs em nuvem como OpenRouter/Gemini/Anthropic).
 3. Configure **Narrator** com **Ollama**, **LM Studio** ou **KoboldCpp** apontando para seu modelo local sem censura (ex: `http://127.0.0.1:11434/v1`).
 4. Clique em **Testar Conexão** em cada card e **Salvar Configurações** (gravado em `data/settings.json`).

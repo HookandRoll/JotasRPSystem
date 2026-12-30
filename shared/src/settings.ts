@@ -10,6 +10,7 @@ export const LLMProviderTypeSchema = z.enum([
   'anthropic',
   'agy_cli',
   'codex_cli',
+  'claude_cli',
 ]);
 export type LLMProviderType = z.infer<typeof LLMProviderTypeSchema>;
 
@@ -113,6 +114,14 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
     provider: 'codex_cli',
     baseUrl: 'codex',
     defaultModel: '',
+    requiresKey: false,
+  },
+  {
+    id: 'claude_cli',
+    label: 'Claude CLI (claude — sua conta Claude)',
+    provider: 'claude_cli',
+    baseUrl: 'claude',
+    defaultModel: 'sonnet',
     requiresKey: false,
   },
   {

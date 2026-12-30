@@ -320,8 +320,18 @@ async function findOnSystemPath(binaryName: string): Promise<boolean> {
   return false;
 }
 
-async function resolveCliBinary(fallbackName: string, winCandidatePaths: string[]): Promise<string> {
-  const configuredPath = process.env[fallbackName === 'agy' ? 'RPS_AGY_PATH' : 'RPS_CODEX_PATH'];
+const CLAUDE_WIN_CANDIDATES: string[] = [path.join(os.homedir(), '.local', 'bin', 'claude.exe')];
+
+type CliName = 'agy' | 'codex' | 'claude';
+
+const CLI_PATH_ENV: Record<CliName, string> = {
+  agy: 'RPS_AGY_PATH',
+  codex: 'RPS_CODEX_PATH',
+  claude: 'RPS_CLAUDE_PATH',
+};
+
+async function resolveCliBinary(fallbackName: CliName, winCandidatePaths: string[]): Promise<string> {
+  const configuredPath = process.env[CLI_PATH_ENV[fallbackName]];
   if (configuredPath) return configuredPath;
   if (process.platform === 'win32') {
     for (const candidate of winCandidatePaths) {
@@ -336,10 +346,10 @@ async function resolveCliBinary(fallbackName: string, winCandidatePaths: string[
   return fallbackName;
 }
 
-export async function getCliAvailability(): Promise<{ agy: boolean; codex: boolean }> {
+export async function getCliAvailability(): Promise<Record<CliName, boolean>> {
   const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-  const check = async (name: 'agy' | 'codex', envKey: 'RPS_AGY_PATH' | 'RPS_CODEX_PATH', candidates: string[]) => {
-    const envPath = process.env[envKey]?.trim();
+  const check = async (name: CliName, candidates: string[]) => {
+    const envPath = process.env[CLI_PATH_ENV[name]]?.trim();
     if (envPath) {
       try {
         await fs.access(envPath);
@@ -361,25 +371,26 @@ export async function getCliAvailability(): Promise<{ agy: boolean; codex: boole
     return findOnSystemPath(name);
   };
 
-  const [agy, codex] = await Promise.all([
-    check('agy', 'RPS_AGY_PATH', [path.join(localAppData, 'agy', 'bin', 'agy.exe')]),
-    check('codex', 'RPS_CODEX_PATH', [
-      path.join(localAppData, 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe'),
-    ]),
+  const [agy, codex, claude] = await Promise.all([
+    check('agy', [path.join(localAppData, 'agy', 'bin', 'agy.exe')]),
+    check('codex', [path.join(localAppData, 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe')]),
+    check('claude', CLAUDE_WIN_CANDIDATES),
   ]);
-  return { agy, codex };
+  return { agy, codex, claude };
 }
 
 function runSpawnCapture(
   binary: string,
   args: string[],
   stdinText?: string,
-  timeoutMs = 180_000
+  timeoutMs = 180_000,
+  cwd?: string
 ): Promise<{ stdout: string; stderr: string; code: number | null }> {
   return new Promise((resolve, reject) => {
     const child = spawn(binary, args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      cwd,
     });
 
     let stdout = '';
@@ -543,6 +554,52 @@ async function callCodexCli(
   }
 }
 
+async function callClaudeCli(
+  config: AgentModelConfig,
+  messages: ChatMessage[],
+  jsonMode: boolean
+): Promise<string> {
+  const binary = await resolveCliBinary('claude', CLAUDE_WIN_CANDIDATES);
+  const prompt = formatMessagesForCli(messages, jsonMode);
+  const args = [
+    '-p',
+    '--output-format',
+    'json',
+    '--effort',
+    'medium',
+    '--tools',
+    '',
+    '--safe-mode',
+    '--strict-mcp-config',
+    '--disable-slash-commands',
+    '--no-session-persistence',
+    '--system-prompt',
+    'Você é o motor de texto de um RPG. Siga as instruções do bloco [SYSTEM] e responda somente com o conteúdo pedido.',
+  ];
+  if (config.model.trim() && !config.model.startsWith('mock')) {
+    args.push('--model', config.model.trim());
+  }
+
+  const res = await runSpawnCapture(binary, args, prompt, 300_000, os.tmpdir());
+  let result: { is_error?: boolean; stop_reason?: string; result?: string };
+  try {
+    result = JSON.parse(res.stdout) as typeof result;
+  } catch {
+    throw new Error(`Claude CLI (claude) falhou (exit ${res.code}).`);
+  }
+  if (res.code !== 0 || result.is_error) {
+    throw new Error(`Claude CLI (claude) retornou erro: ${result.result?.trim() || `exit ${res.code}`}`);
+  }
+  if (result.stop_reason === 'max_tokens') {
+    throw new Error('Resposta incompleta do Claude CLI (claude).');
+  }
+  const text = result.result?.trim();
+  if (!text) {
+    throw new Error('Resposta vazia do Claude CLI (claude).');
+  }
+  return text;
+}
+
 export async function completeText(
   config: AgentModelConfig,
   messages: ChatMessage[],
@@ -559,6 +616,8 @@ export async function completeText(
       return callAgyCli(config, messages, jsonMode);
     case 'codex_cli':
       return callCodexCli(config, messages, jsonMode);
+    case 'claude_cli':
+      return callClaudeCli(config, messages, jsonMode);
     case 'mock':
       throw new Error('Mock provider deve ser tratado pela função chamadora com mockFallback.');
   }
