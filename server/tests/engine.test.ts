@@ -671,17 +671,17 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
 
     // 1c. Canonical short-name resolution and 6-axis clamping in relations
     const normRes = parseUploadedFile(
-      'xmen_norm.json',
+      'crew_norm.json',
       JSON.stringify({
         rps_template_version: 2,
         characters: [
-          { name: 'Emma Frost (Rainha Branca)', personality: 'Elitista' },
-          { name: 'Katherine "Kitty" Pryde', personality: 'Corajosa' },
+          { name: 'Lina Prado (Vela Azul)', personality: 'Elitista' },
+          { name: 'Beatriz "Bia" Montes', personality: 'Corajosa' },
         ],
         relations: [
           {
-            fromName: 'Emma Frost',
-            toName: 'Kitty',
+            fromName: 'Lina Prado',
+            toName: 'Bia',
             label: 'Rivalidade',
             affinity: -99,
             trust: -8,
@@ -698,8 +698,8 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
     expect(normRes.kind).toBe('characters_batch');
     if (normRes.kind === 'characters_batch') {
       const rel = normRes.relations?.[0];
-      expect(rel?.fromName).toBe('Emma Frost (Rainha Branca)');
-      expect(rel?.toName).toBe('Katherine "Kitty" Pryde');
+      expect(rel?.fromName).toBe('Lina Prado (Vela Azul)');
+      expect(rel?.toName).toBe('Beatriz "Bia" Montes');
       expect(rel?.affinity).toBe(-10);
       expect(rel?.tension).toBe(10);
       expect(rel?.fear).toBe(0);
@@ -825,8 +825,8 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
     });
     const now = new Date().toISOString();
     await store.saveCharacter(snap.meta.id, {
-      id: 'agente_vargas',
-      name: 'Agente Vargas',
+      id: 'agente_pontal',
+      name: 'Agente Pontal',
       role: 'Chefe de Segurança',
       tier: 'secondary',
       origin: 'user',
@@ -887,37 +887,37 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
 
     // Save a Canonical secret HQ with explicit secret marker
     await store.saveLocation(snap.meta.id, {
-      id: 'base_secreta_shield',
-      name: 'Base Secreta da S.H.I.E.L.D.',
+      id: 'base_secreta_farol',
+      name: 'Base Secreta da Ordem do Farol',
       scope: 'canonical',
       category: 'secret_facility',
       region: 'Coordenadas Classificadas',
-      controlledBy: 'S.H.I.E.L.D.',
+      controlledBy: 'Ordem do Farol',
       accessLevel: 'secret',
       status: 'under_lockdown',
       description: 'Instalação tática subterrânea.',
       atmosphere: 'Luzes táticas azuis e aço escovado.',
       currentState: 'Protocolo de lockdown ativo.',
-      features: ['Hangar de Quinjets', 'Celas de contenção'],
+      features: ['Hangar de Dirigíveis', 'Celas de contenção'],
       subLocations: [],
       hiddenCues: 'Um terminal do nível 7 recebe pacotes criptografados fora da rede oficial.',
-      secrets: ['SEGREDO_LOCAL_CELULA_HYDRA_777'],
+      secrets: ['SEGREDO_LOCAL_CELULA_NEVOA_777'],
       connectedLocationIds: [],
       notableFacts: ['Credencial Nível 7 obrigatória.'],
-      tags: ['shield'],
+      tags: ['farol'],
       updatedAt: new Date().toISOString(),
     });
 
-    const switched = await store.setActiveLocation(snap.meta.id, 'base_secreta_shield');
-    expect(switched.worldState.activeLocationId).toBe('base_secreta_shield');
-    expect(switched.timeline.currentLocationName).toBe('Base Secreta da S.H.I.E.L.D.');
+    const switched = await store.setActiveLocation(snap.meta.id, 'base_secreta_farol');
+    expect(switched.worldState.activeLocationId).toBe('base_secreta_farol');
+    expect(switched.timeline.currentLocationName).toBe('Base Secreta da Ordem do Farol');
 
     const pack = await orchestrator.getActiveContextPack(snap.meta.id);
-    expect(pack.contextText).toContain('Base Secreta da S.H.I.E.L.D.');
+    expect(pack.contextText).toContain('Base Secreta da Ordem do Farol');
     expect(pack.contextText).toContain('Em Lockdown');
-    expect(pack.contextText).toContain('Hangar de Quinjets');
+    expect(pack.contextText).toContain('Hangar de Dirigíveis');
     expect(pack.contextText).toContain('terminal do nível 7');
-    expect(pack.contextText).not.toContain('SEGREDO_LOCAL_CELULA_HYDRA_777');
+    expect(pack.contextText).not.toContain('SEGREDO_LOCAL_CELULA_NEVOA_777');
   });
 
   it('deduplicates GMD initialNpcs against existing characters by canonical name, alias, or nickname', () => {
@@ -947,15 +947,15 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       updatedAt: now,
     };
     const chars = [
-      { ...base, id: 'emma_frost_rainha_branca', name: 'Emma Frost (Rainha Branca)' },
-      { ...base, id: 'henry_hank_mccoy_fera', name: 'Henry "Hank" McCoy (Fera)' },
-      { ...base, id: 'logan_wolverine', name: 'Logan (Wolverine)' },
+      { ...base, id: 'lina_prado_vela_azul', name: 'Lina Prado (Vela Azul)' },
+      { ...base, id: 'mateus_teo_serra_vigia', name: 'Mateus "Teo" Serra (Vigia)' },
+      { ...base, id: 'ravi_faroleiro', name: 'Ravi (Faroleiro)' },
     ];
 
-    expect(matchExistingCharacter(chars, 'npc_emma_frost', 'Emma Frost')?.id).toBe('emma_frost_rainha_branca');
-    expect(matchExistingCharacter(chars, 'npc_hank_mccoy', 'Hank McCoy')?.id).toBe('henry_hank_mccoy_fera');
-    expect(matchExistingCharacter(chars, 'npc_logan_wolverine', 'Wolverine')?.id).toBe('logan_wolverine');
-    expect(matchExistingCharacter(chars, 'npc_sargento_vargas', 'Sargento Vargas')).toBeUndefined();
+    expect(matchExistingCharacter(chars, 'npc_lina_prado', 'Lina Prado')?.id).toBe('lina_prado_vela_azul');
+    expect(matchExistingCharacter(chars, 'npc_teo_serra', 'Teo Serra')?.id).toBe('mateus_teo_serra_vigia');
+    expect(matchExistingCharacter(chars, 'npc_ravi_faroleiro', 'Faroleiro')?.id).toBe('ravi_faroleiro');
+    expect(matchExistingCharacter(chars, 'npc_sargento_pontal', 'Sargento Pontal')).toBeUndefined();
   });
 
   it('supports regenerating the last Narrator reply and undoing the last turn while protecting SCM checkpoints', async () => {
@@ -963,11 +963,11 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       name: 'Teste Undo & Regenerate',
       ruleSystemId: 'hero_world_yze',
       universe: 'Marvel',
-      playerName: 'Juliano',
+      playerName: 'Dario',
     });
     const plan = await orchestrator.planNewSeason(snap.meta.id, {
       title: 'Season 1',
-      premise: 'Treino na mansão.',
+      premise: 'Patrulha no cais.',
       plotSeeds: [],
     });
 
@@ -998,11 +998,11 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       name: 'Teste Calendario Eventos',
       ruleSystemId: 'hero_world_yze',
       universe: 'Marvel',
-      playerName: 'Juliano',
+      playerName: 'Dario',
     });
     const plan = await orchestrator.planNewSeason(snap.meta.id, {
       title: 'Season 1',
-      premise: 'Rotina e shows em NY.',
+      premise: 'Festas de inverno na ilha.',
       plotSeeds: [],
     });
 
@@ -1025,12 +1025,12 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       },
       {
         id: 'sched_future_public',
-        title: 'Show da Cristal (Dazzler)',
+        title: 'Festival das Lanternas',
         description: 'Combinado em roleplay para o dia 09.',
         targetDateISO: '',
         targetDay: tl.currentDay + 5,
         targetTime: '21:00',
-        locationName: 'Manhattan',
+        locationName: 'Brumalta',
         priority: 'mandatory',
         visibility: 'public',
         source: 'chat_pin',
@@ -1061,7 +1061,7 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
     expect(pack.contextText).toContain('AVISO SÉRIO — EVENTOS AGENDADOS PARA HOJE');
     expect(pack.contextText).toContain('Emboscada no Hangar');
     // Public future event appears as reminder
-    expect(pack.contextText).toContain('Show da Cristal (Dazzler)');
+    expect(pack.contextText).toContain('Festival das Lanternas');
     // Secret future event is hidden by Fog-of-War
     expect(pack.contextText).not.toContain('Traicao Secreta Futura');
 
@@ -1078,7 +1078,7 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       continuityBrief: 'Dia encerrado.',
       scheduledEventsToAdd: [
         {
-          title: 'Reuniao com Xavier',
+          title: 'Reunião com Ravi',
           description: 'Combinada para depois de amanha.',
           targetDateISO: '',
           targetDay: tl.currentDay + 3,
@@ -1092,22 +1092,22 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
 
     const updatedTl = await store.getTimeline(snap.meta.id);
     expect(updatedTl.scheduledEvents.find((e) => e.id === 'sched_today_secret')?.status).toBe('completed');
-    expect(updatedTl.scheduledEvents.some((e) => e.title === 'Reuniao com Xavier' && e.source === 'keeper_auto')).toBe(true);
+    expect(updatedTl.scheduledEvents.some((e) => e.title === 'Reunião com Ravi' && e.source === 'keeper_auto')).toBe(true);
   });
 
   it('resolves Physical Clock categories, explicit "- tempo -" actions (ignoring spoken dialogue), forward episode sync, and provisional-to-real Keeper reconciliation', async () => {
     // 1. Explicit duration inside "- ... -" wins over spoken dialogue ("espere 5 minutinhos" ignored, "9 minutos" used!)
-    const showerMsg = 'Estou quase pronto, espere 5 minutinhos - Tomo um banho e volto em 9 minutos - Demorei demais?';
-    expect(extractExplicitActionDuration(showerMsg)?.minutes).toBe(9);
-    // Clock readings like "Vejo que é 8 horas da manhã" must NOT be mistaken for an 8-hour duration!
+    const repairMsg = 'Espere 5 minutinhos aqui - Ajusto a bússola em 9 minutos - Já podemos partir?';
+    expect(extractExplicitActionDuration(repairMsg)?.minutes).toBe(9);
+    // A clock reading inside an action is not an elapsed duration.
     expect(
-      extractExplicitActionDuration('- olho o relógio e Vejo que é 8 horas da manhã, me movo para a cozinha -')
+      extractExplicitActionDuration('- verifico no painel que é 7 horas da manhã e abro a oficina -')
     ).toBeNull();
     expect(extractExplicitActionDuration('Vou dormir por 8 horas.')?.minutes).toBe(480);
     const provShower = resolveProvisionalTurnMinutes(
-      showerMsg,
-      'Ele olha o relogio.',
-      { timeCategory: 'short_activity', timeReason: 'Banho' },
+      repairMsg,
+      'O ponteiro para de oscilar.',
+      { timeCategory: 'short_activity', timeReason: 'Reparo' },
       false
     );
     expect(provShower.minutes).toBe(9);
@@ -1130,11 +1130,11 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       name: 'Teste Relogio Fisico',
       ruleSystemId: 'hero_world_yze',
       universe: 'Marvel',
-      playerName: 'Juliano',
+      playerName: 'Dario',
     });
     const plan = await orchestrator.planNewSeason(snap.meta.id, {
       title: 'Season 1',
-      premise: 'Rotina na mansao.',
+      premise: 'Rotina na estação.',
       plotSeeds: [],
     });
     const tl = await store.getTimeline(snap.meta.id);
@@ -1148,7 +1148,7 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
     // 5. Provisional turn gets upgraded to confirmed real clock by reconcileTurnClockWithKeeper
     await orchestrator.startEpisodeWithNarrator(snap.meta.id, {}, () => {});
     const beforeTurn = await store.getTimeline(snap.meta.id);
-    const turn = await orchestrator.playNarratorTurn(snap.meta.id, showerMsg, () => {});
+    const turn = await orchestrator.playNarratorTurn(snap.meta.id, repairMsg, () => {});
     expect(turn.entry.elapsedMinutes).toBe(9);
 
     const trBefore = (await store.getTranscript(snap.meta.id, plan.seasonId, plan.arcId, plan.episodeId)).map((e) =>
@@ -1169,7 +1169,7 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       endLimit: 'Dia 1 — 23:59',
       availableMinutes: 120,
       provisionalMinutes: 9,
-      provisionalReason: 'Banho',
+      provisionalReason: 'Reparo',
       fallbackLocation: beforeTurn.currentLocationName,
     });
     expect(reconciled?.elapsedMinutes).toBe(9);
@@ -1185,11 +1185,11 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       name: 'Teste SubLocais SCM',
       ruleSystemId: 'hero_world_yze',
       universe: 'Marvel',
-      playerName: 'Juliano',
+      playerName: 'Dario',
     });
     const plan = await orchestrator.planNewSeason(snap.meta.id, {
       title: 'Season 1',
-      premise: 'Vida na mansao.',
+      premise: 'Rotina no alojamento.',
       plotSeeds: [],
     });
 
@@ -1199,8 +1199,8 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       ...baseLoc,
       subLocations: [
         {
-          id: 'quarto_juliano',
-          name: 'Quarto de Hospedes de Juliano',
+          id: 'quarto_dario',
+          name: 'Alojamento de Dario',
           floorOrWing: '2º Andar',
           accessLevel: 'public',
           status: 'intact',
@@ -1208,22 +1208,22 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
           atmosphere: 'Silencioso.',
           currentState: 'Arrumado.',
           notableObjects: ['Criado-mudo'],
-          typicalOccupants: ['Juliano'],
+          typicalOccupants: ['Dario'],
         },
       ],
     });
 
-    // SCM places a 30-inch TV in Juliano's bedroom AND creates Nightcrawler's new bedroom
+    // SCM updates an existing room and creates a second one in the same batch.
     await store.applyScmUpdates(snap.meta.id, plan.seasonId, plan.arcId, plan.episodeId, {
-      summaryMarkdown: 'Juliano comprou uma TV de 30 polegadas pro quarto e Noturno ganhou seu proprio quarto.',
+      summaryMarkdown: 'Dario instalou um telescópio no alojamento. Lia recebeu um quarto no segundo andar.',
       keyEvents: [],
       characterUpserts: [
         {
-          id: 'kurt_wagner',
-          name: 'Kurt Wagner (Noturno)',
+          id: 'lia_norte',
+          name: 'Lia Norte (Guia)',
           status: 'active',
           subStatus: 'training',
-          subStatusNote: 'Treinando na Sala de Perigo',
+          subStatusNote: 'Treinando no simulador de voo',
           currentLocationId: activeLocId,
           addGoals: [],
           addSecrets: [],
@@ -1239,21 +1239,21 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
           addNotableFacts: [],
           subLocationUpserts: [
             {
-              id: 'quarto_juliano',
-              name: 'Quarto de Hospedes de Juliano',
-              addNotableObjects: ['TV de tubo de 30 polegadas'],
+              id: 'quarto_dario',
+              name: 'Alojamento de Dario',
+              addNotableObjects: ['Telescópio de latão'],
               removeNotableObjects: [],
               addTypicalOccupants: [],
               removeTypicalOccupants: [],
             },
             {
-              id: 'quarto_noturno',
-              name: 'Quarto de Kurt Wagner (Noturno)',
+              id: 'quarto_lia',
+              name: 'Quarto de Lia Norte (Guia)',
               floorOrWing: '2º Andar — Ala Jovem',
-              description: 'Quarto com barra de trapezio no teto e posters de circo.',
-              addNotableObjects: ['Trapezio preso ao teto'],
+              description: 'Quarto com mapas e uma pequena bancada.',
+              addNotableObjects: ['Atlas de navegação'],
               removeNotableObjects: [],
-              addTypicalOccupants: ['Kurt Wagner (Noturno)'],
+              addTypicalOccupants: ['Lia Norte (Guia)'],
               removeTypicalOccupants: [],
             },
           ],
@@ -1263,12 +1263,12 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       playerUpdates: { addNotes: [], addInventory: [], removeInventory: [], addConditions: [], removeConditions: [] },
     });
 
-    await store.setActiveLocation(snap.meta.id, activeLocId, 'quarto_juliano');
+    await store.setActiveLocation(snap.meta.id, activeLocId, 'quarto_dario');
     const pack = await orchestrator.getActiveContextPack(snap.meta.id);
-    expect(pack.contextText).toContain('TV de tubo de 30 polegadas');
-    expect(pack.contextText).toContain('Quarto de Kurt Wagner (Noturno)');
+    expect(pack.contextText).toContain('Telescópio de latão');
+    expect(pack.contextText).toContain('Quarto de Lia Norte (Guia)');
     expect(pack.contextText).toContain('Em Treinamento');
-    expect(pack.contextText).toContain('Treinando na Sala de Perigo');
+    expect(pack.contextText).toContain('Treinando no simulador de voo');
   });
 
   it('hydrates off-screen saved locations on-demand when mentioned in roleplay while enforcing Fog-of-War on secrets', async () => {
@@ -1276,7 +1276,7 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       name: 'Teste Locais Sob Demanda',
       ruleSystemId: 'hero_world_yze',
       universe: 'Marvel',
-      playerName: 'Juliano',
+      playerName: 'Dario',
     });
     const plan = await orchestrator.planNewSeason(snap.meta.id, {
       title: 'Season 1',
@@ -1286,60 +1286,60 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
 
     const now = new Date().toISOString();
     await store.saveLocation(snap.meta.id, {
-      id: 'shopping_westchester',
-      name: 'Shopping de Westchester',
+      id: 'mercado_brumalta',
+      name: 'Mercado de Brumalta',
       scope: 'canonical',
       category: 'city_landmark',
-      region: 'Westchester, NY',
+      region: 'Brumalta, Arquipélago Azul',
       controlledBy: 'Civil',
       accessLevel: 'public',
       status: 'intact',
-      description: 'Shopping amplo dos anos 90 com loja de eletronicos e praca de alimentacao.',
+      description: 'Mercado coberto com lojas de instrumentos e bancas de frutas.',
       atmosphere: 'Musica pop nos alto-falantes e cheiro de pipoca.',
       currentState: 'Movimentado no fim de semana.',
       features: [],
       subLocations: [
         {
-          id: 'loja_eletronicos',
-          name: 'Loja de Eletronicos',
+          id: 'loja_instrumentos',
+          name: 'Loja de Instrumentos',
           floorOrWing: '2º Piso',
           accessLevel: 'public',
           status: 'intact',
-          description: 'Prateleiras de TVs de tubo e videocassetes.',
-          atmosphere: 'Barulho de dezenas de telas ligadas.',
+          description: 'Prateleiras de bússolas e lunetas.',
+          atmosphere: 'Ruído de engrenagens.',
           currentState: 'Aberta.',
-          notableObjects: ['TV de 30 polegadas em promocao'],
+          notableObjects: ['Luneta em promoção'],
           typicalOccupants: [],
         },
       ],
-      hiddenCues: 'Um vigia observa mutantes perto das escadas rolantes.',
-      secrets: ['SEGREDO_PURIFICADORES_SHOPPING_404'],
+      hiddenCues: 'Um vigia observa o movimento perto da entrada.',
+      secrets: ['SEGREDO_MERCADO_404'],
       connectedLocationIds: [],
       notableFacts: [],
-      tags: ['westchester'],
+      tags: ['brumalta'],
       updatedAt: now,
     });
 
-    // Before mentioning the mall: active context pack does NOT include Shopping de Westchester
+    // Before mentioning the market: active context pack does NOT include Mercado de Brumalta
     const beforePack = await orchestrator.getActiveContextPack(snap.meta.id);
-    expect(beforePack.contextText).not.toContain('Shopping de Westchester');
+    expect(beforePack.contextText).not.toContain('Mercado de Brumalta');
     expect(beforePack.stats.locationsIncluded).toBe(1);
 
-    // Player mentions going to Shopping de Westchester in dialogue
+    // Player mentions going to Mercado de Brumalta in dialogue
     await store.appendTranscript(snap.meta.id, plan.seasonId, plan.arcId, plan.episodeId, {
       id: 'msg_shop_1',
       role: 'player',
-      content: 'Bora pegar o carro e ir no Shopping de Westchester comprar uma TV!',
+      content: 'Vou procurar uma luneta no Mercado de Brumalta.',
       timestamp: now,
     });
 
     const afterPack = await orchestrator.getActiveContextPack(snap.meta.id);
     expect(afterPack.stats.locationsIncluded).toBe(2);
     expect(afterPack.contextText).toContain('Locais Mencionados / Destinos na Memória');
-    expect(afterPack.contextText).toContain('Shopping de Westchester');
-    expect(afterPack.contextText).toContain('Loja de Eletronicos');
+    expect(afterPack.contextText).toContain('Mercado de Brumalta');
+    expect(afterPack.contextText).toContain('Loja de Instrumentos');
     // Fog-of-War MUST still block the private secret!
-    expect(afterPack.contextText).not.toContain('SEGREDO_PURIFICADORES_SHOPPING_404');
+    expect(afterPack.contextText).not.toContain('SEGREDO_MERCADO_404');
   });
 
   it('hydrates bestiary on-demand and keeps static contextPack prefix before dynamic tail for GPU KV-cache stability', async () => {
@@ -1347,11 +1347,11 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       name: 'Teste Bestiario Sob Demanda',
       ruleSystemId: 'hero_world_yze',
       universe: 'Marvel',
-      playerName: 'Juliano',
+      playerName: 'Dario',
     });
     const plan = await orchestrator.planNewSeason(snap.meta.id, {
       title: 'Season 1',
-      premise: 'Rotina tranquila na mansao.',
+      premise: 'Turno tranquilo na estação.',
       plotSeeds: [],
     });
 
@@ -1359,32 +1359,32 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
     const ws = await store.getWorldState(snap.meta.id);
     ws.factions = [
       {
-        id: 'purificadores_stryker',
-        name: 'Purificadores (Cruzada de William Stryker)',
+        id: 'corsarios_nevoa',
+        name: 'Corsários (Frota da Névoa)',
         kind: 'faction',
-        leader: 'William Stryker',
-        territory: 'EUA',
-        ideology: 'Antimutante',
+        leader: 'Nilo Vale',
+        territory: 'Ilhas',
+        ideology: 'Expansionista',
         memberIds: [],
-        minionIds: ['purificador_choque'],
+        minionIds: ['corsario_choque'],
         power: 7,
         influence: 6,
         stanceTowardPlayer: 'hostile',
-        currentGoal: 'Cacar mutantes',
+        currentGoal: 'Tomar o porto',
         currentActivity: 'Patrulha',
         reactionToPlayer: '',
         factionRelations: [],
         recentEvents: [],
       },
       {
-        id: 'imperio_shiar',
-        name: "Império Shi'ar (Corte Imperial)",
+        id: 'imperio_aurion',
+        name: "Império de Aurion (Corte Solar)",
         kind: 'faction',
-        leader: 'Lilandra',
+        leader: 'Zara',
         territory: 'Espaco',
         ideology: 'Imperial',
         memberIds: [],
-        minionIds: ['comandos_morte_shiar'],
+        minionIds: ['sentinelas_aurion'],
         power: 9,
         influence: 8,
         stanceTowardPlayer: 'neutral',
@@ -1397,50 +1397,50 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
     ];
     ws.bestiary = [
       {
-        id: 'purificador_choque',
-        name: 'Purificador de Choque',
-        factionId: 'purificadores_stryker',
+        id: 'corsario_choque',
+        name: 'Corsário de Choque',
+        factionId: 'corsarios_nevoa',
         threatTier: 'minion',
-        role: 'Infantaria antimutante',
-        description: 'Soldado de assalto equipado contra mutantes.',
+        role: 'Infantaria naval',
+        description: 'Soldado de assalto com armadura leve.',
         equipmentOrPowers: 'Rifle de pulso',
         tactics: 'Cerco em dupla',
         weaknesses: 'Pouca blindagem',
-        tags: ['purificadores'],
+        tags: ['corsarios'],
       },
       {
-        id: 'comandos_morte_shiar',
-        name: "Comando da Morte Shi'ar",
-        factionId: 'imperio_shiar',
+        id: 'sentinelas_aurion',
+        name: "Sentinela de Aurion",
+        factionId: 'imperio_aurion',
         threatTier: 'elite',
         role: 'Assassino cosmico',
         description: 'Unidade de elite alienigena.',
         equipmentOrPowers: 'Armas de plasma',
         tactics: 'Emboscada',
         weaknesses: 'Sobrecarga energetica',
-        tags: ['shiar'],
+        tags: ['aurion'],
       },
     ];
     await store.saveWorldState(snap.meta.id, ws);
 
-    // Quiet scene: neither Purifiers nor Shi'ar are mentioned -> 0 bestiary entries hydrated
+    // Quiet scene: neither Corsairs nor Aurion are mentioned -> 0 bestiary entries hydrated
     const quietPack = await orchestrator.getActiveContextPack(snap.meta.id);
     expect(quietPack.stats.bestiaryIncluded).toBe(0);
-    expect(quietPack.contextText).not.toContain('Purificador de Choque');
-    expect(quietPack.contextText).not.toContain("Comando da Morte Shi'ar");
+    expect(quietPack.contextText).not.toContain('Corsário de Choque');
+    expect(quietPack.contextText).not.toContain("Sentinela de Aurion");
 
-    // Mention Purifiers in dialogue -> only Purifiers hydrate, Shi'ar stays unloaded!
+    // Mention Corsairs in dialogue -> only Corsairs hydrate, Aurion stays unloaded!
     await store.appendTranscript(snap.meta.id, plan.seasonId, plan.arcId, plan.episodeId, {
-      id: 'msg_purif_1',
+      id: 'msg_corsario_1',
       role: 'player',
-      content: 'Vi um furgao dos Purificadores parado perto do portao!',
+      content: 'Vi um navio dos Corsários ancorado na baía!',
       timestamp: now,
     });
 
     const alertPack = await orchestrator.getActiveContextPack(snap.meta.id);
     expect(alertPack.stats.bestiaryIncluded).toBe(1);
-    expect(alertPack.contextText).toContain('Purificador de Choque');
-    expect(alertPack.contextText).not.toContain("Comando da Morte Shi'ar");
+    expect(alertPack.contextText).toContain('Corsário de Choque');
+    expect(alertPack.contextText).not.toContain("Sentinela de Aurion");
 
     // Static prefix (NPCs Presentes) MUST appear BEFORE dynamic Bestiary for KV-cache reuse!
     const npcsIdx = alertPack.contextText.indexOf('## Fichas de Atuação dos NPCs Presentes');
@@ -1451,14 +1451,14 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
 
   it('scrubs leaked internal clock stamps and <INTERNAL_STATE> tags from narrator prose', () => {
     const raw = [
-      '[[NPC:logan_wolverine]] — "Não me deve nada, garoto."',
+      '[[NPC:lia_norte]] — "As lanternas já estão acesas."',
       '',
-      '[RELÓGIO FÍSICO ATUAL: 16/05/1996 (Dia 3) · 15:58]',
-      '<INTERNAL_STATE>Relógio oficial: 16/05/1996 (Dia 3) · 15:58</INTERNAL_STATE>',
-      '<SCENE_STATE>{"timeCategory":"dialogue","timeReason":"Conversa","locationName":"Varanda","speakerId":"logan_wolverine","speakerName":"Logan"}</SCENE_STATE>',
+      '[RELÓGIO FÍSICO ATUAL: 08/02/2031 (Dia 5) · 11:24]',
+      '<INTERNAL_STATE>Relógio oficial: 08/02/2031 (Dia 5) · 11:24</INTERNAL_STATE>',
+      '<SCENE_STATE>{"timeCategory":"dialogue","timeReason":"Conversa","locationName":"Mirante","speakerId":"lia_norte","speakerName":"Lia"}</SCENE_STATE>',
     ].join('\n');
     const parsed = parseNarratorDirectives(raw, 'hero_world_yze');
-    expect(parsed.prose).toBe('[[NPC:logan_wolverine]] — "Não me deve nada, garoto."');
+    expect(parsed.prose).toBe('[[NPC:lia_norte]] — "As lanternas já estão acesas."');
     expect(parsed.prose).not.toContain('RELÓGIO FÍSICO');
     expect(parsed.prose).not.toContain('INTERNAL_STATE');
     expect(parsed.sceneState?.timeCategory).toBe('dialogue');
@@ -1474,8 +1474,8 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       ],
     };
     const seedsWithPendingGuaranteed = [
-      { id: 'seed_1', title: 'Resgate SP', description: '', priority: 'must_happen' as const, status: 'resolved' as const, addedBy: 'player' as const },
-      { id: 'seed_3', title: 'Alianca Pulse e Emma', description: '', priority: 'must_happen' as const, status: 'in_progress' as const, addedBy: 'player' as const },
+      { id: 'seed_1', title: 'Reparo da ponte', description: '', priority: 'must_happen' as const, status: 'resolved' as const, addedBy: 'player' as const },
+      { id: 'seed_3', title: 'Acordo com a guilda de cartógrafos', description: '', priority: 'must_happen' as const, status: 'in_progress' as const, addedBy: 'player' as const },
       { id: 'seed_opt', title: 'Evento Opcional', description: '', priority: 'may_happen' as const, status: 'pending' as const, addedBy: 'player' as const },
     ];
 
@@ -1496,18 +1496,18 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
 
   it('computes season-aware daylight descriptions and supports guided redo without polluting transcript', async () => {
     // 16:00 in May in NY (Northern spring) is bright mid-afternoon, NOT sunset!
-    const nySpring16 = describeDaylightForClock('1996-05-18', 16, 0, 'Westchester, NY');
+    const nySpring16 = describeDaylightForClock('2024-05-18', 16, 0, 'Westchester, NY');
     expect(nySpring16).toContain('Plena tarde clara');
     expect(nySpring16).toContain('primavera');
     expect(nySpring16).toContain('20:05');
 
     // 16:40 in December in NY (Northern winter) IS near sunset
-    const nyWinter1640 = describeDaylightForClock('1996-12-18', 16, 40, 'Westchester, NY');
+    const nyWinter1640 = describeDaylightForClock('2024-12-18', 16, 40, 'Westchester, NY');
     expect(nyWinter1640).toContain('inverno');
     expect(nyWinter1640).toContain('Pôr do sol');
 
     // 16:00 in May in São Paulo (Southern autumn)
-    const spMay16 = describeDaylightForClock('1996-05-18', 16, 0, 'São Paulo, Brasil');
+    const spMay16 = describeDaylightForClock('2024-05-18', 16, 0, 'São Paulo, Brasil');
     expect(spMay16).toContain('outono');
 
     // Guided redo regenerates the last narrator reply cleanly without persisting the correction instruction to transcript
@@ -1515,22 +1515,22 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       name: 'Teste Redo Guiado',
       ruleSystemId: 'hero_world_yze',
       universe: 'Marvel',
-      playerName: 'Juliano',
+      playerName: 'Dario',
     });
     await orchestrator.planNewSeason(snap.meta.id, {
       title: 'Season 1',
       premise: 'Teste de redo guiado.',
       plotSeeds: [],
     });
-    await orchestrator.playNarratorTurn(snap.meta.id, 'Olho pela janela da cozinha.', () => {});
+    await orchestrator.playNarratorTurn(snap.meta.id, 'Subo ao mirante do farol.', () => {});
     const redoRes = await orchestrator.regenerateLastNarratorReply(
       snap.meta.id,
       () => {},
-      'O objeto azul no corredor já foi resolvido antes, não repita isso.'
+      'A ponte já foi consertada no turno anterior, não repita isso.'
     );
     expect(redoRes.entry.role).toBe('narrator');
     const allTexts = redoRes.transcript.map((m) => m.content).join('\n');
-    expect(allTexts).not.toContain('O objeto azul no corredor já foi resolvido antes');
+    expect(allTexts).not.toContain('A ponte já foi consertada no turno anterior');
   });
 
   it('caps cumulative positive relation gains to +3 per episode across multiple SCM batches', () => {
@@ -1538,7 +1538,7 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
     const batch1 = clampScmRelationUpsertsForEpisode(
       [
         {
-          fromId: 'emma_frost_rainha_branca',
+          fromId: 'lia_norte',
           toId: 'player',
           affinityDelta: 4,
           trustDelta: 2,
@@ -1546,7 +1546,7 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
           fearDelta: 0,
           respectDelta: 5,
           attachmentDelta: 3,
-          summary: 'Almoço na mansão',
+          summary: 'Reparo do rádio',
         },
       ],
       totals
@@ -1561,7 +1561,7 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
     const batch2 = clampScmRelationUpsertsForEpisode(
       [
         {
-          fromId: 'emma_frost_rainha_branca',
+          fromId: 'lia_norte',
           toId: 'player',
           affinityDelta: 2,
           trustDelta: 2,
@@ -1569,7 +1569,7 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
           fearDelta: 0,
           respectDelta: 1,
           attachmentDelta: 2,
-          summary: 'Vinho no salão',
+          summary: 'Mapa recuperado',
         },
       ],
       totals
@@ -1580,15 +1580,15 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
     expect(batch2[0].attachmentDelta).toBe(0);
     // Tension went from -3 + 4 = +1; and severe negative drops / tension spikes are NOT capped!
     expect(batch2[0].tensionDelta).toBe(4);
-    expect(totals['emma_frost_rainha_branca->player'].affinity).toBe(3);
-    expect(totals['emma_frost_rainha_branca->player'].trust).toBe(3);
-    expect(totals['emma_frost_rainha_branca->player'].respect).toBe(3);
+    expect(totals['lia_norte->player'].affinity).toBe(3);
+    expect(totals['lia_norte->player'].trust).toBe(3);
+    expect(totals['lia_norte->player'].respect).toBe(3);
 
     // Severe betrayal in batch 3: negative trust/affinity drops and high tension spikes pass through uncapped!
     const batch3 = clampScmRelationUpsertsForEpisode(
       [
         {
-          fromId: 'scott_summers_ciclope',
+          fromId: 'ravi_vale',
           toId: 'player',
           affinityDelta: -5,
           trustDelta: -5,
@@ -1778,7 +1778,7 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
     const yzeSnap = await store.createCampaign({
       name: 'XP YZE Campaign',
       system: 'hero_world_yze',
-      playerName: 'Pulse',
+      playerName: 'Dario',
     });
     await orchestrator.planNewSeason(yzeSnap.meta.id, {
       premise: 'Teste de XP YZE',
@@ -1792,7 +1792,7 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       'season_01',
       'arc_01',
       'ep_01',
-      'Pulse enfrentou combate contra o constructo, protegeu aliados, descobriu a infiltração e teve sucesso extraordinário a 550 BPM sobrevivendo à explosão.'
+      'Dario enfrentou os invasores, protegeu a tripulação e descobriu uma passagem. Teve sucesso extraordinário ao guiar o navio pela neblina.'
     );
 
     const eval1 = await orchestrator.evaluateCampaignXp(yzeSnap.meta.id, { scope: 'pending_completed' });
@@ -1871,23 +1871,23 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
     // 2. Threat Level 1-10 -> Required successes = Threat Level × 2
     expect(computeRequiredSuccesses(2, 2)).toBe(4);   // Capanga T2 -> 4
     expect(computeRequiredSuccesses(7, 7)).toBe(14);  // Vilão T7 -> 14
-    expect(computeRequiredSuccesses(8, 8)).toBe(16);  // Juggernaut T8 -> 16
+    expect(computeRequiredSuccesses(8, 8)).toBe(16);  // Bastião T8 -> 16
     expect(computeRequiredSuccesses(10, 10)).toBe(20);// Cósmico T10 -> 20
 
     // 3. Asymmetric NPC stats + live combat tracker appear in Narrator Context Pack
     const snap = await store.createCampaign({
-      name: 'Juggernaut Combat Tracker Test',
+      name: 'Bastião Combat Tracker Test',
       system: 'hero_world_yze',
-      playerName: 'Pulse',
+      playerName: 'Dario',
     });
     await orchestrator.planNewSeason(snap.meta.id, {
-      premise: 'Ataque do Fanático',
+      premise: 'Ataque do Bastião',
       plotSeeds: [],
       activate: true,
     });
     await store.saveCharacter(snap.meta.id, {
-      id: 'cain_marko_juggernaut',
-      name: 'Cain Marko (Juggernaut)',
+      id: 'ivo_rocha_bastiao',
+      name: 'Ivo Rocha (Bastião)',
       role: 'Força Imparável',
       tier: 'villain',
       threatTier: 'boss',
@@ -1897,12 +1897,12 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       sourceUrl: '',
       portraitUrl: '',
       powersOrTraits: 'Imparável em movimento',
-      weaknesses: 'Vulnerável a ataques psíquicos se perder o capacete',
+      weaknesses: 'A viseira embaça com a umidade',
       status: 'active',
       subStatus: 'available',
       subStatusNote: '',
       currentLocationId: '',
-      appearance: 'Gigante blindado com capacete metálico',
+      appearance: 'Armadura de cobre com ombreiras largas',
       personality: 'Brutal e confiante',
       speechStyle: '',
       exampleDialogue: '',
@@ -1918,13 +1918,13 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
     const ep = await store.getEpisode(snap.meta.id, 'season_01', 'arc_01', 'ep_01');
     await store.saveEpisode(snap.meta.id, {
       ...ep,
-      featuredCharacterIds: ['cain_marko_juggernaut'],
+      featuredCharacterIds: ['ivo_rocha_bastiao'],
       sceneMode: 'combat',
       combatTrackers: [
         {
-          id: 'cmb_jugg',
-          characterId: 'cain_marko_juggernaut',
-          name: 'Cain Marko (Juggernaut)',
+          id: 'cmb_bastiao',
+          characterId: 'ivo_rocha_bastiao',
+          name: 'Ivo Rocha (Bastião)',
           threatLevel: 8,
           constitution: 8,
           currentSuccesses: 3,
@@ -1946,9 +1946,9 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
   it('parses valid and malformed Narrator <COMBAT_UPDATE> tags safely and enforces canonical NPC/Bestiary stats', () => {
     // 1. Valid multi-tag output (SCENE_STATE + COMBAT_UPDATE + ROLL_REQUEST)
     const cleanReply = [
-      'A parede explode quando o Fanático e um Sentinela invadem o pátio!',
+      'O Bastião e um Autômato entram no pátio.',
       '<SCENE_STATE>{"timeCategory":"dialogue","locationName":"Pátio","speakerId":"narrator"}</SCENE_STATE>',
-      '<COMBAT_UPDATE>{"targets":[{"name":"Juggernaut","threatLevel":4,"constitution":4,"addSuccesses":0,"notes":"Capacete intacto"},{"name":"Sentinela Mark III","notes":"Rastreando mutantes"}]}</COMBAT_UPDATE>',
+      '<COMBAT_UPDATE>{"targets":[{"name":"Bastião","threatLevel":4,"constitution":4,"addSuccesses":0,"notes":"Capacete intacto"},{"name":"Autômato Tipo II","notes":"Vigiando o cais"}]}</COMBAT_UPDATE>',
       '<ROLL_REQUEST>{"reason":"Desviar da investida","attribute":"Agilidade","skill":"Atletismo","modifier":-2}</ROLL_REQUEST>',
     ].join('\n');
 
@@ -1962,8 +1962,8 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
     const mockSnap = {
       characters: [
         {
-          id: 'cain_marko_juggernaut',
-          name: 'Cain Marko (Juggernaut)',
+          id: 'ivo_rocha_bastiao',
+          name: 'Ivo Rocha (Bastião)',
           threatLevel: 8,
           stats: { Força: 8, Agilidade: 2, Mente: 2, Presença: 7, Constituição: 8 },
         },
@@ -1971,8 +1971,8 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       worldState: {
         bestiary: [
           {
-            id: 'sentinela_mark_iii',
-            name: 'Sentinela Mark III (Caçador de Mutantes)',
+            id: 'automato_tipo_ii',
+            name: 'Autômato Tipo II (Vigia do Cais)',
             threatTier: 'elite',
             constitution: 6,
           },
@@ -1980,22 +1980,22 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       } as any,
     };
 
-    // Server MUST override LLM's guessed tier=4 with Juggernaut's real T8 (16 successes!) and Sentinela's real T5 (10 successes!)
+    // Server MUST override LLM's guessed tier=4 with Bastião's real T8 (16 successes!) and Autômato's real T5 (10 successes!)
     const trackers1 = applyCombatUpdateToTrackers(mockSnap, [], parsed1.combatUpdate!);
     expect(trackers1).toHaveLength(2);
-    expect(trackers1[0].name).toBe('Cain Marko (Juggernaut)');
+    expect(trackers1[0].name).toBe('Ivo Rocha (Bastião)');
     expect(trackers1[0].threatLevel).toBe(8);
     expect(trackers1[0].constitution).toBe(8);
     expect(trackers1[0].requiredSuccesses).toBe(16);
-    expect(trackers1[1].name).toContain('Sentinela Mark III');
+    expect(trackers1[1].name).toContain('Autômato Tipo II');
     expect(trackers1[1].threatLevel).toBe(5);
     expect(trackers1[1].constitution).toBe(6);
     expect(trackers1[1].requiredSuccesses).toBe(10);
 
     // 2. Malformed LLM syntax: missing closing tag, smart quotes, trailing comma, bare array, alias fields ("delta", "con")
-    const sloppyReply = `Colossus acerta um gancho brutal no Fanático!\n<COMBAT_UPDATE>[{“name”:“Juggernaut”,“delta”:3,“notes”:“Recuou dois passos mas segue de pé”,},]`;
+    const sloppyReply = `A guarda empurra o Bastião para fora do portão!\n<COMBAT_UPDATE>[{“name”:“Bastião”,“delta”:3,“notes”:“Recuou dois passos mas segue de pé”,},]`;
     const parsed2 = parseNarratorDirectives(sloppyReply, 'hero_world_yze');
-    expect(parsed2.prose).toBe('Colossus acerta um gancho brutal no Fanático!');
+    expect(parsed2.prose).toBe('A guarda empurra o Bastião para fora do portão!');
     expect(parsed2.combatUpdate?.targets[0].addSuccesses).toBe(3);
 
     const trackers2 = applyCombatUpdateToTrackers(mockSnap, trackers1, parsed2.combatUpdate!);
@@ -2004,10 +2004,10 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
     expect(trackers2[0].status).toBe('active'); // 3/12 still standing!
     expect(trackers2[0].notes).toContain('segue de pé');
 
-    // 2b. Real-world gemma4-heretic typos observed in live test: missing closing quote on key (`"constitution:6`) & stuttered key (`"threatLevel_level"`)
-    const gemmaRealQuirk = `A sala se materializa.\n<COMBAT_UPDATE>{"targets":[{"name":"Sentinela Mark III","threatLevel_level":5,"constitution:6,"addSuccesses":0,"notes":"Materializando"},{"name":"Soldado de Choque Purificador","threatLevel":1,"constitution:2,"addSuccesses":0}]}</COMBAT_UPDATE>`;
-    const parsedGemma = parseNarratorDirectives(gemmaRealQuirk, 'hero_world_yze');
-    expect(parsedGemma.prose).toBe('A sala se materializa.');
+    // 2b. Malformed generated keys: missing closing quote on key (`"constitution:6`) & stuttered key (`"threatLevel_level"`)
+    const malformedKeys = `A ponte levadiça desce.\n<COMBAT_UPDATE>{"targets":[{"name":"Autômato Tipo II","threatLevel_level":5,"constitution:6,"addSuccesses":0,"notes":"Materializando"},{"name":"Guarda do Cais","threatLevel":1,"constitution:2,"addSuccesses":0}]}</COMBAT_UPDATE>`;
+    const parsedGemma = parseNarratorDirectives(malformedKeys, 'hero_world_yze');
+    expect(parsedGemma.prose).toBe('A ponte levadiça desce.');
     expect(parsedGemma.combatUpdate?.targets).toHaveLength(2);
     expect(parsedGemma.combatUpdate?.targets[0].threatLevel).toBe(5);
     expect(parsedGemma.combatUpdate?.targets[0].constitution).toBe(6);
@@ -2026,8 +2026,8 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
   });
 
   it('persists 3rd-level emergencyNotes per episode, auto-clears on episode end, and elevates direct relation directives inside NPC cards', async () => {
-    // 1. High-affinity/respect/trust Aliado Leal (e.g., Emma Frost) gets explicit override directive
-    const emmaProfile = computeRelationProfile({
+    // 1. High-affinity/respect/trust Aliado Leal (e.g., Lina Prado) gets explicit override directive
+    const linaProfile = computeRelationProfile({
       affinity: 10,
       trust: 6,
       tension: 4,
@@ -2036,8 +2036,8 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       attachment: 6,
       isRomantic: false,
     });
-    expect(emmaProfile.archetype).toBe('Aliado Leal');
-    expect(emmaProfile.behavioralDirective).toContain('SOBRESCREVE frieza/hostilidade');
+    expect(linaProfile.archetype).toBe('Aliado Leal');
+    expect(linaProfile.behavioralDirective).toContain('SOBRESCREVE frieza/hostilidade');
 
     // 2. Episode emergencyNotes persist during episode and clear automatically when episode completes
     const snap = await store.createCampaign({
@@ -2045,12 +2045,12 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       ruleSystemId: 'hero_world_yze',
       universe: 'Marvel',
       premise: 'Teste de 3º nível de memória e peso de relação direta.',
-      playerName: 'Juliano',
+      playerName: 'Dario',
     });
     await orchestrator.planNewSeason(snap.meta.id, {
       title: 'Season 1',
-      premise: 'Início na mansão.',
-      plotSeeds: [{ title: 'Treino matinal', priority: 'must_happen' }],
+      premise: 'Início na estação.',
+      plotSeeds: [{ title: 'Teste do farol', priority: 'must_happen' }],
       activate: true,
     });
     const activeMeta = await store.getCampaignMeta(snap.meta.id);
@@ -2064,15 +2064,15 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
 
     const savedEp1 = await store.saveEpisode(snap.meta.id, {
       ...ep1,
-      emergencyNotes: 'Treinei de manhã e atingi 550BPM; só Bobby e Xavier sabem.',
+      emergencyNotes: 'A chave do farol está no armário AZ-42. Só a equipe de manutenção sabe.',
     });
-    expect(savedEp1.emergencyNotes).toContain('550BPM');
+    expect(savedEp1.emergencyNotes).toContain('AZ-42');
 
     // Add an acidic NPC with high direct relation to player and verify Context Pack embeds the direct relation right inside the NPC card
-    const emma = await store.saveCharacter(snap.meta.id, {
-      id: 'emma_frost',
-      name: 'Emma Frost',
-      role: 'Telepata',
+    const lina = await store.saveCharacter(snap.meta.id, {
+      id: 'lina_prado',
+      name: 'Lina Prado',
+      role: 'Piloto',
       tier: 'ally',
       origin: 'user',
       sourceUrl: '',
@@ -2085,7 +2085,7 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       subStatusNote: '',
       appearance: '',
       exampleDialogue: '',
-      powersOrTraits: 'Telepatia',
+      powersOrTraits: 'Navegação',
       weaknesses: '',
       backstory: '',
       actingSubtext: '',
@@ -2097,13 +2097,13 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
     });
     await store.saveEpisode(snap.meta.id, {
       ...savedEp1,
-      featuredCharacterIds: [emma.id],
+      featuredCharacterIds: [lina.id],
     });
     await store.saveRelations(snap.meta.id, {
       relations: [
         {
-          id: 'rel_emma_player',
-          fromId: emma.id,
+          id: 'rel_lina_player',
+          fromId: lina.id,
           toId: 'player',
           label: 'Abertura cautelosa',
           affinity: 10,
@@ -2113,7 +2113,7 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
           respect: 10,
           attachment: 6,
           isRomantic: false,
-          summary: 'Emma respeita e confia em Juliano.',
+          summary: 'Lina confia nas decisões de Dario.',
           history: [],
           updatedAt: new Date().toISOString(),
         },
@@ -2122,13 +2122,13 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
     });
 
     const ctx = await orchestrator.getActiveContextPack(snap.meta.id);
-    expect(ctx.contextText).toContain('RELAÇÃO DIRETA ATUAL COM JULIANO');
+    expect(ctx.contextText).toContain('RELAÇÃO DIRETA ATUAL COM DARIO');
     expect(ctx.contextText).toContain('Aliado Leal');
     expect(ctx.contextText).toContain('SOBRESCREVE frieza/hostilidade');
 
     // Play a turn and close episode -> emergencyNotes MUST be wiped on completed ep_01 and empty on ep_02
     await orchestrator.startEpisodeWithNarrator(snap.meta.id, {}, () => {});
-    await orchestrator.playNarratorTurn(snap.meta.id, 'Converso diretamente com Emma no corredor.', () => {});
+    await orchestrator.playNarratorTurn(snap.meta.id, 'Peço a Lina que confira a rota.', () => {});
     const endRes = await orchestrator.endEpisodeAndRunPipeline(snap.meta.id, '');
 
     const finishedEp1 = await store.getEpisode(
@@ -2179,13 +2179,13 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       name: 'Teste Medo Limita Afinidade',
       ruleSystemId: 'hero_world_yze',
       universe: 'Marvel',
-      playerName: 'Juliano',
+      playerName: 'Dario',
     });
     await store.saveRelations(snap.meta.id, {
       relations: [
         {
           id: 'rel_fear_cap',
-          fromId: 'npc_hank',
+          fromId: 'npc_ravi',
           toId: 'player',
           label: 'Cautela',
           affinity: 10,
@@ -2211,7 +2211,7 @@ describe('Disk Memory Store & 4-Agent End-to-End Campaign Pipeline', () => {
       name: 'Teste EpXContext',
       ruleSystemId: 'hero_world_yze',
       universe: 'Marvel',
-      playerName: 'Juliano',
+      playerName: 'Dario',
     });
     const plan = await orchestrator.planNewSeason(snap.meta.id, {
       title: 'Season 1',

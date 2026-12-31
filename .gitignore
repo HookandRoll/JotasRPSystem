@@ -10,3 +10,21 @@ pictures/
 *.log
 .DS_Store
 
+# Relatórios privados de desenvolvimento
+/PROJECT_REVIEW_DOC.md
+/REVISAO_*.md
+/CORRECOES_BLOCO_*.md
+
+# Dados de campanha copiados para fora de data/
+.rps/
+.rps-pending.json
+transcript.jsonl
+
+# Modelos locais do narrador
+*.gguf
+
+# Testes e fixtures de uso exclusivamente local
+/server/tests/private/
+/server/tests/fixtures/private/
+*.private.test.ts
+

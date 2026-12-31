@@ -26,14 +26,14 @@ describe('Memória Hierárquica, Diário do Protagonista e Blindagem do SCM', ()
       name: 'Campanha Teste Memória',
       system: 'hero_world_yze',
       genre: 'Super-Heróis',
-      playerName: 'Juliano',
+      playerName: 'Dario',
     });
     const player = await store.getPlayer(snap.meta.id);
-    player.biography = 'Idade: 23 anos. 1,86m, físico parrudo, cabelos castanho-escuros longos.';
-    player.inventory = ['Medalha do pai', 'Uniforme tático'];
+    player.biography = 'Cartógrafo de cabelos grisalhos. Usa um colete laranja e óculos redondos.';
+    player.inventory = ['Bússola de bronze', 'Uniforme tático'];
     player.conditions = [
-      'Cansaço muscular residual da jardinagem do dia anterior',
-      'Coração-Reator estável',
+      'Desgaste leve da travessia do dia anterior',
+      'Visão noturna ativa',
     ];
     await store.savePlayer(snap.meta.id, player);
 
@@ -50,20 +50,20 @@ describe('Memória Hierárquica, Diário do Protagonista e Blindagem do SCM', ()
     const now = new Date().toISOString();
 
     await store.saveCharacter(ctx.id, {
-      id: 'charles_xavier',
-      name: 'Charles Xavier',
+      id: 'ravi_vale',
+      name: 'Ravi Vale',
       role: 'Mentor',
       tier: 'ally',
       origin: 'imported',
       sourceUrl: '',
       portraitUrl: '',
-      powersOrTraits: 'Telepatia',
-      weaknesses: 'Paraplegia',
+      powersOrTraits: 'Orientação magnética',
+      weaknesses: 'Vertigem',
       status: 'active',
       subStatus: 'available',
       subStatusNote: '',
       currentLocationId: '',
-      appearance: 'Homem careca em cadeira de rodas motorizada (NUNCA se levanta).',
+      appearance: 'Piloto com uma jaqueta de couro verde e um lenço estampado.',
       personality: 'Diplomático, empático e estrategista.',
       speechStyle: 'Calmo e culto',
       exampleDialogue: '',
@@ -71,7 +71,7 @@ describe('Memória Hierárquica, Diário do Protagonista e Blindagem do SCM', ()
       actingSubtext: '',
       goals: [],
       secrets: [],
-      memories: ['[7-8 meses antes] Batalha do Clube do Inferno.'],
+      memories: ['[7-8 meses antes] Travessia do estreito.'],
       tags: [],
       updatedAt: now,
     });
@@ -81,14 +81,14 @@ describe('Memória Hierárquica, Diário do Protagonista e Blindagem do SCM', ()
       keyEvents: [],
       characterUpserts: [
         {
-          id: 'charles_xavier',
-          name: 'Charles Xavier',
+          id: 'ravi_vale',
+          name: 'Ravi Vale',
           appearance: 'Expressão acolhedora durante o chá.',
           personality: 'Calmo na cena.',
           actingSubtext: 'Preocupado com os recrutas.',
           addGoals: [],
           addSecrets: [],
-          addMemories: ['Conversou com Juliano no escritório.', '[Dia 1 · 14/05/1996] Já tinha data.'],
+          addMemories: ['Conversou com Dario na estação.', '[Dia 1 · 14/03/2026] Já tinha data.'],
         },
         {
           id: 'novo_npc_teste',
@@ -97,38 +97,38 @@ describe('Memória Hierárquica, Diário do Protagonista e Blindagem do SCM', ()
           personality: 'Desconfiado.',
           addGoals: [],
           addSecrets: [],
-          addMemories: ['Conheceu Juliano na entrada.'],
+          addMemories: ['Conheceu Dario na entrada.'],
         },
       ],
       locationUpserts: [],
       relationUpserts: [],
       playerUpdates: {
-        addNotes: ['Conversou com Xavier sobre limites do poder.'],
+        addNotes: ['Revisou a rota da travessia com Ravi.'],
         addInventory: ['Comunicador auricular'],
         removeInventory: ['Uniforme tático'],
         addConditions: ['Fadiga leve do treino'],
-        removeConditions: ['jardinagem do dia anterior'],
+        removeConditions: ['travessia do dia anterior'],
       },
     });
 
-    const xavier = await store.getCharacter(ctx.id, 'charles_xavier');
-    expect(xavier?.appearance).toContain('cadeira de rodas');
-    expect(xavier?.personality).toBe('Diplomático, empático e estrategista.');
-    expect(xavier?.actingSubtext).toBe('Preocupado com os recrutas.');
-    expect(xavier?.memories[1]).toMatch(/^\[Dia \d+ · \d{2}\/\d{2}\/\d{4}\] Conversou com Juliano/);
-    expect(xavier?.memories[2]).toBe('[Dia 1 · 14/05/1996] Já tinha data.');
+    const ravi = await store.getCharacter(ctx.id, 'ravi_vale');
+    expect(ravi?.appearance).toContain('jaqueta de couro');
+    expect(ravi?.personality).toBe('Diplomático, empático e estrategista.');
+    expect(ravi?.actingSubtext).toBe('Preocupado com os recrutas.');
+    expect(ravi?.memories[1]).toMatch(/^\[Dia \d+ · \d{2}\/\d{2}\/\d{4}\] Conversou com Dario/);
+    expect(ravi?.memories[2]).toBe('[Dia 1 · 14/03/2026] Já tinha data.');
 
     const novo = await store.getCharacter(ctx.id, 'novo_npc_teste');
     expect(novo?.appearance).toBe('Jaqueta preta e cicatriz no queixo.');
     expect(novo?.personality).toBe('Desconfiado.');
 
     const player = await store.getPlayer(ctx.id);
-    expect(player.conditions).not.toContain('Cansaço muscular residual da jardinagem do dia anterior');
-    expect(player.conditions).toContain('Coração-Reator estável');
+    expect(player.conditions).not.toContain('Desgaste leve da travessia do dia anterior');
+    expect(player.conditions).toContain('Visão noturna ativa');
     expect(player.conditions).toContain('Fadiga leve do treino');
     expect(player.inventory).toContain('Comunicador auricular');
     expect(player.inventory).not.toContain('Uniforme tático');
-    expect(player.latestDayMemories).toContain('Conversou com Xavier sobre limites do poder.');
+    expect(player.latestDayMemories).toContain('Revisou a rota da travessia com Ravi.');
   });
 
   it('compacta o último dia do protagonista no Diário ao virar o dia no runScm e injeta tudo no Context Pack', async () => {
@@ -138,7 +138,7 @@ describe('Memória Hierárquica, Diário do Protagonista e Blindagem do SCM', ()
     await store.appendTranscript(ctx.id, ctx.seasonId, ctx.arcId, ctx.episodeId, {
       id: 't1',
       role: 'player',
-      content: 'Conversei com Scott no hangar sobre o reparo do jato.',
+      content: 'Combinei a revisão dos mapas com Lia na biblioteca.',
       timestamp: new Date().toISOString(),
     });
     await orch.runScm(ctx.id);
@@ -158,7 +158,7 @@ describe('Memória Hierárquica, Diário do Protagonista e Blindagem do SCM', ()
     await store.appendTranscript(ctx.id, ctx.seasonId, ctx.arcId, ctx.episodeId, {
       id: 't2',
       role: 'player',
-      content: 'No Dia 2, fiz o primeiro treino controlado na Sala de Perigo.',
+      content: 'No Dia 2, testei a bússola no observatório.',
       timestamp: new Date().toISOString(),
     });
     await orch.runScm(ctx.id);
@@ -183,58 +183,35 @@ describe('Memória Hierárquica, Diário do Protagonista e Blindagem do SCM', ()
 
   it('gera e injeta memória hierárquica em 3 camadas (5 recentes + 20 médio + longo >25) para NPCs', async () => {
     const ctx = await setupActiveCampaign();
-    const now = new Date().toISOString();
-
-    // Cria NPC com 28 memórias pré-existentes (> 25 para acionar médio E longo prazo)
-    const seedMemories = Array.from({ length: 28 }, (_, i) => `[Dia ${(i % 4) + 1} · 1${(i % 4) + 4}/05/1996] Evento memorável #${i + 1} com Juliano.`);
-    const snap0 = await store.getCampaignSnapshot(ctx.id);
-    const firstLocId = snap0.locations[0]?.id ?? '';
-
+    // O SCM simulado atualiza o primeiro NPC da lista, independentemente dos destaques do episódio.
+    const snapshot = await store.getCampaignSnapshot(ctx.id);
+    const npc = snapshot.characters[0];
+    const seedMemories = Array.from({ length: 28 }, (_, i) =>
+      `[Dia ${(i % 4) + 1} · 1${(i % 4) + 4}/03/2026] Evento memorável #${i + 1} com Dario.`
+    );
     await store.saveCharacter(ctx.id, {
-      id: 'emma_teste',
-      name: 'Emma Teste',
-      role: 'Telepata',
-      tier: 'neutral',
-      origin: 'imported',
-      sourceUrl: '',
-      portraitUrl: '',
-      powersOrTraits: 'Telepatia',
-      weaknesses: '',
-      status: 'active',
-      subStatus: 'available',
-      subStatusNote: '',
-      currentLocationId: firstLocId,
-      appearance: 'Cabelos loiros platinados e traje branco.',
-      personality: 'Sarcástica e orgulhosa.',
-      speechStyle: 'Refinada',
-      exampleDialogue: '',
-      backstory: '',
-      actingSubtext: '',
-      goals: [],
-      secrets: [],
+      ...npc,
+      currentLocationId: snapshot.locations[0]?.id ?? '',
       memories: seedMemories,
-      tags: [],
-      updatedAt: now,
     });
 
-    // Coloca Emma como primeiro NPC da cena para o mock SCM adicionar memória a ela
     const ep = await store.getEpisode(ctx.id, ctx.seasonId, ctx.arcId, ctx.episodeId);
-    ep.featuredCharacterIds = ['emma_teste'];
+    ep.featuredCharacterIds = [npc.id];
     await store.saveEpisode(ctx.id, ep);
 
     await store.appendTranscript(ctx.id, ctx.seasonId, ctx.arcId, ctx.episodeId, {
-      id: 't_emma',
+      id: 't_memoria',
       role: 'player',
-      content: 'Conversei com Emma Teste no salão.',
-      timestamp: now,
+      content: `Conversei com ${npc.name} no salão.`,
+      timestamp: new Date().toISOString(),
     });
     await orch.runScm(ctx.id);
 
-    const emma = await store.getCharacter(ctx.id, 'emma_teste');
-    expect(emma?.memories.length).toBeGreaterThanOrEqual(29);
-    expect(emma?.mediumTermMemorySummary).toBeTruthy();
-    expect(emma?.longTermMemorySummary).toBeTruthy();
-    expect(emma?.memoryDigestCount).toBe(emma?.memories.length);
+    const updated = await store.getCharacter(ctx.id, npc.id);
+    expect(updated?.memories.length).toBeGreaterThanOrEqual(29);
+    expect(updated?.mediumTermMemorySummary).toBeTruthy();
+    expect(updated?.longTermMemorySummary).toBeTruthy();
+    expect(updated?.memoryDigestCount).toBe(updated?.memories.length);
 
     const snap = await store.getCampaignSnapshot(ctx.id);
     const pack = buildNarratorContextPack(snap, ctx.seasonId, ctx.arcId, ctx.episodeId, [], []);
@@ -248,20 +225,20 @@ describe('Memória Hierárquica, Diário do Protagonista e Blindagem do SCM', ()
     const now = new Date().toISOString();
 
     await store.saveCharacter(ctx.id, {
-      id: 'robert_bobby_drake_homem_de_gelo_iceman',
-      name: 'Robert "Bobby" Drake (Homem de Gelo / Iceman)',
-      role: 'Integrante dos X-Men',
+      id: 'mateus_teo_serra_olho_de_aguia_vigia',
+      name: 'Mateus "Teo" Serra (Olho de Águia / Vigia)',
+      role: 'Guia da expedição',
       tier: 'neutral',
       origin: 'imported',
       sourceUrl: '',
-      portraitUrl: '/api/campaigns/x/portraits/bobby.jpg',
-      powersOrTraits: 'Criocinese',
+      portraitUrl: '/api/campaigns/x/portraits/teo.jpg',
+      powersOrTraits: 'Visão telescópica',
       weaknesses: '',
       status: 'active',
       subStatus: 'available',
       subStatusNote: '',
-      currentLocationId: 'mansao_xavier',
-      appearance: 'Jovem atlético de sorriso fácil.',
+      currentLocationId: 'posto_serra',
+      appearance: 'Guia de chapéu largo e botas de trilha.',
       personality: 'Brincalhão e leal.',
       speechStyle: 'Informal',
       exampleDialogue: '',
@@ -275,21 +252,21 @@ describe('Memória Hierárquica, Diário do Protagonista e Blindagem do SCM', ()
     });
 
     await store.applyScmUpdates(ctx.id, ctx.seasonId, ctx.arcId, ctx.episodeId, {
-      summaryMarkdown: 'Bobby ajudou no almoço.',
+      summaryMarkdown: 'Teo organizou a oficina.',
       keyEvents: [],
       characterUpserts: [
         {
-          id: 'robert_bobby_drake_homem_de_gelo',
-          name: 'Robert "Bobby" Drake (Homem de Gelo / Iceman)',
+          id: 'mateus_teo_serra_olho_de_aguia',
+          name: 'Mateus "Teo" Serra (Olho de Águia / Vigia)',
           addGoals: [],
           addSecrets: [],
-          addMemories: ['Ajudou a montar a mesa do almoço.'],
+          addMemories: ['Ajudou a montar a bancada de trabalho.'],
         },
       ],
       locationUpserts: [],
       relationUpserts: [
         {
-          fromId: 'robert_bobby_drake_homem_de_gelo',
+          fromId: 'mateus_teo_serra_olho_de_aguia',
           toId: 'player',
           label: 'Camaradagem',
           affinityDelta: 1,
@@ -298,23 +275,23 @@ describe('Memória Hierárquica, Diário do Protagonista e Blindagem do SCM', ()
           fearDelta: 0,
           respectDelta: 0,
           attachmentDelta: 0,
-          summary: 'Ajudou no almoço.',
-          addHistory: 'Montou a mesa.',
+          summary: 'Ajudou na oficina.',
+          addHistory: 'Montou a bancada.',
         },
       ],
       playerUpdates: { addNotes: [], addInventory: [], removeInventory: [], addConditions: [], removeConditions: [] },
     });
 
     const chars = await store.listCharacters(ctx.id);
-    const bobbies = chars.filter((c) => c.id.includes('bobby'));
-    expect(bobbies).toHaveLength(1);
-    expect(bobbies[0].id).toBe('robert_bobby_drake_homem_de_gelo_iceman');
-    expect(bobbies[0].portraitUrl).toBe('/api/campaigns/x/portraits/bobby.jpg');
-    expect(bobbies[0].memories.some((m) => m.includes('mesa do almoço'))).toBe(true);
+    const guides = chars.filter((c) => c.id.includes('teo'));
+    expect(guides).toHaveLength(1);
+    expect(guides[0].id).toBe('mateus_teo_serra_olho_de_aguia_vigia');
+    expect(guides[0].portraitUrl).toBe('/api/campaigns/x/portraits/teo.jpg');
+    expect(guides[0].memories.some((m) => m.includes('bancada de trabalho'))).toBe(true);
 
     const rels = await store.getRelations(ctx.id);
-    expect(rels.relations.some((r) => r.fromId === 'robert_bobby_drake_homem_de_gelo_iceman' && r.toId === 'player')).toBe(true);
-    expect(rels.relations.some((r) => r.fromId === 'robert_bobby_drake_homem_de_gelo')).toBe(false);
+    expect(rels.relations.some((r) => r.fromId === 'mateus_teo_serra_olho_de_aguia_vigia' && r.toId === 'player')).toBe(true);
+    expect(rels.relations.some((r) => r.fromId === 'mateus_teo_serra_olho_de_aguia')).toBe(false);
   });
 
   it('mantém o checkpoint válido após reconciliação de relógio e injeta summary.md do episódio ativo no Context Pack', async () => {

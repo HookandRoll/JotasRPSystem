@@ -103,7 +103,7 @@ beforeEach(async () => {
   const created = await store.createCampaign({
     name: 'Campanha Regressao B1B2',
     system: 'hero_world_yze',
-    playerName: 'Juliano',
+    playerName: 'Dario',
     startDateISO: '2026-03-14',
   });
   id = created.meta.id;
@@ -420,8 +420,8 @@ describe('Bloco 1 · Fix 3: Reversão de efeitos colaterais em Undo/Redo (combat
           return new Response('LLM offline', { status: 503 });
         }
         return makeOpenAiSseResponse(
-          `[[NARRATOR]] Seu golpe atinge o Juggernaut com força bruta!\n` +
-            `<COMBAT_UPDATE>{"action":"add_successes","name":"Juggernaut","threatLevel":6,"constitution":6,"addSuccesses":3,"notes":"Impacto direto"}</COMBAT_UPDATE>\n` +
+          `[[NARRATOR]] Seu golpe atinge o Bastião com força bruta!\n` +
+            `<COMBAT_UPDATE>{"action":"add_successes","name":"Bastião","threatLevel":6,"constitution":6,"addSuccesses":3,"notes":"Impacto direto"}</COMBAT_UPDATE>\n` +
             `<SCENE_STATE>{"timeCategory":"quick_action","timeReason":"Golpe em combate"}</SCENE_STATE>`
         );
       })
@@ -429,7 +429,7 @@ describe('Bloco 1 · Fix 3: Reversão de efeitos colaterais em Undo/Redo (combat
     await setProviderOpenAi('narrator');
 
     const roll = rollYze(
-      { system: 'hero_world_yze', reason: 'Ataque no Juggernaut', attribute: 'Força', baseDice: 4, skillDice: 0, powerDice: 0, modifier: 0 },
+      { system: 'hero_world_yze', reason: 'Ataque no Bastião', attribute: 'Força', baseDice: 4, skillDice: 0, powerDice: 0, modifier: 0 },
       () => 6
     );
     await orchestrator.recordRollAndResolve(id, roll, true);
@@ -551,7 +551,7 @@ describe('Bloco 1 · Fix 4: Presença física unificada (System 2, System 3, fal
           fear: 0,
           respect: 6,
           attachment: 5,
-          summary: 'Confia em Juliano.',
+          summary: 'Confia em Dario.',
           updatedAt: now,
         }),
       ],
@@ -635,8 +635,8 @@ describe('Bloco 1 · Fix 4: Presença física unificada (System 2, System 3, fal
       ...baseLoc,
       subLocations: [
         {
-          id: 'quarto_juliano',
-          name: 'Quarto de Juliano',
+          id: 'quarto_dario',
+          name: 'Quarto de Dario',
           floorOrWing: '2º Andar',
           accessLevel: 'restricted',
           status: 'intact',
@@ -644,11 +644,11 @@ describe('Bloco 1 · Fix 4: Presença física unificada (System 2, System 3, fal
           atmosphere: 'Silencioso',
           currentState: 'Fechado',
           notableObjects: [],
-          typicalOccupants: ['Juliano'],
+          typicalOccupants: ['Dario'],
         },
         {
-          id: 'sala_de_perigo',
-          name: 'Sala de Perigo',
+          id: 'sala_de_voo',
+          name: 'Sala de Voo',
           floorOrWing: 'Subsolo',
           accessLevel: 'restricted',
           status: 'intact',
@@ -656,13 +656,13 @@ describe('Bloco 1 · Fix 4: Presença física unificada (System 2, System 3, fal
           atmosphere: 'Metálica',
           currentState: 'Ativa',
           notableObjects: [],
-          typicalOccupants: ['Logan'],
+          typicalOccupants: ['Tadeu'],
         },
       ],
     });
     await store.saveCharacter(id, CharacterFileSchema.parse({
-      id: 'logan_x',
-      name: 'Logan',
+      id: 'tadeu_luz',
+      name: 'Tadeu',
       role: 'Mentor',
       status: 'active',
       subStatus: 'training',
@@ -671,31 +671,31 @@ describe('Bloco 1 · Fix 4: Presença física unificada (System 2, System 3, fal
       updatedAt: now,
     }));
     await store.saveCharacter(id, CharacterFileSchema.parse({
-      id: 'ororo_remota',
-      name: 'Ororo Munroe',
+      id: 'lina_remota',
+      name: 'Lina Prado',
       role: 'Líder em campo',
       status: 'active',
-      currentLocationId: 'manhattan_clube',
+      currentLocationId: 'brumalta_clube',
       updatedAt: now,
     }));
     const ep = await store.getEpisode(id, ...first);
-    await store.saveEpisode(id, { ...ep, featuredCharacterIds: ['ororo_remota'] });
-    await store.setActiveLocation(id, activeLocId, 'quarto_juliano');
+    await store.saveEpisode(id, { ...ep, featuredCharacterIds: ['lina_remota'] });
+    await store.setActiveLocation(id, activeLocId, 'quarto_dario');
 
     const pack = await orchestrator.getActiveContextPack(id);
-    expect(pack.presentCharacters.map((c) => c.id)).not.toContain('logan_x');
-    expect(pack.presentCharacters.map((c) => c.id)).not.toContain('ororo_remota');
+    expect(pack.presentCharacters.map((c) => c.id)).not.toContain('tadeu_luz');
+    expect(pack.presentCharacters.map((c) => c.id)).not.toContain('lina_remota');
     expect(pack.contextText).toContain('Moradores em Outros Cômodos');
-    expect(pack.contextText).toContain('Logan');
+    expect(pack.contextText).toContain('Tadeu');
     expect(pack.contextText).toContain('Treinando no subsolo');
-    expect(pack.contextText).toContain('[OUTRO LOCAL: manhattan_clube] Ororo Munroe');
+    expect(pack.contextText).toContain('[OUTRO LOCAL: brumalta_clube] Lina Prado');
   });
 });
 
 describe('Bloco 1 · Fix 5: SCM catálogo atualizado entre lotes, dedup conservador de locais e relações sequenciais', () => {
   it('atualiza o catálogo de locais entre lotes de 24k chars e não funde locais homônimos em regiões distintas', async () => {
     // Append >25,000 chars of transcript to force at least 2 SCM batches
-    const bigText = 'Relato detalhado da infiltração no prédio comercial em Manhattan. '.repeat(220);
+    const bigText = 'Relato detalhado da infiltração no museu municipal de Brumalta. '.repeat(220);
     await store.appendTranscript(id, ...first, {
       id: 'msg_big_1',
       role: 'player',
@@ -721,24 +721,24 @@ describe('Bloco 1 · Fix 5: SCM catálogo atualizado entre lotes, dedup conserva
 
         if (batchNum === 1) {
           const out1: ScmUpdateOutput = {
-            summaryMarkdown: 'Batch 1: Chegada ao prédio de Manhattan e descoberta de dois galpões distintos.',
-            keyEvents: ['Chegada em Manhattan'],
+            summaryMarkdown: 'Batch 1: Chegada ao museu de Brumalta e descoberta de dois galpões distintos.',
+            keyEvents: ['Chegada em Brumalta'],
             characterUpserts: [],
             locationUpserts: [
               {
-                id: 'edificio_luxo_manhattan',
-                name: 'Edifício de Luxo em Manhattan',
-                region: 'Manhattan, NY',
-                currentState: 'Evento de vendas em andamento',
+                id: 'museu_brumalta',
+                name: 'Museu de Brumalta',
+                region: 'Brumalta, Arquipélago Azul',
+                currentState: 'Mostra de fósseis aberta',
                 addFeatures: [],
                 addSecrets: [],
-                addNotableFacts: ['Leilão secreto no 40º andar'],
+                addNotableFacts: ['Exposição de fósseis no térreo'],
                 subLocationUpserts: [],
               },
               {
-                id: 'galpao_brooklyn',
+                id: 'galpao_rochedo',
                 name: 'Galpão Abandonado',
-                region: 'Brooklyn, NY',
+                region: 'Rochedo, Arquipélago Azul',
                 addFeatures: [],
                 addSecrets: [],
                 addNotableFacts: [],
@@ -752,26 +752,26 @@ describe('Bloco 1 · Fix 5: SCM catálogo atualizado entre lotes, dedup conserva
         }
 
         const out2: ScmUpdateOutput = {
-          summaryMarkdown: 'Batch 2: Confronto no prédio e segunda pista no galpão de Manhattan.',
-          keyEvents: ['Confronto no 40º andar'],
+          summaryMarkdown: 'Batch 2: Encontro no museu e segunda pista no galpão de Brumalta.',
+          keyEvents: ['Vitrine aberta no térreo'],
           characterUpserts: [],
           locationUpserts: [
             {
-              // Different slug, SAME exact name & region -> MUST reuse edificio_luxo_manhattan!
-              id: 'edificio_luxo_zona_manhattan_dup',
-              name: 'Edifício de Luxo em Manhattan',
-              region: 'Manhattan, NY',
-              currentState: 'Evacuado após combate',
+              // Different slug, SAME exact name & region -> MUST reuse museu_brumalta!
+              id: 'museu_zona_brumalta_dup',
+              name: 'Museu de Brumalta',
+              region: 'Brumalta, Arquipélago Azul',
+              currentState: 'Fechado para inspeção',
               addFeatures: [],
               addSecrets: [],
-              addNotableFacts: ['Vidraça destruída'],
+              addNotableFacts: ['Vitrine aberta'],
               subLocationUpserts: [],
             },
             {
-              // SAME name as Brooklyn warehouse, but DIFFERENT region -> MUST stay distinct!
-              id: 'galpao_manhattan',
+              // SAME name as Rochedo warehouse, but DIFFERENT region -> MUST stay distinct!
+              id: 'galpao_brumalta',
               name: 'Galpão Abandonado',
-              region: 'Manhattan, NY',
+              region: 'Brumalta, Arquipélago Azul',
               addFeatures: [],
               addSecrets: [],
               addNotableFacts: [],
@@ -788,16 +788,16 @@ describe('Bloco 1 · Fix 5: SCM catálogo atualizado entre lotes, dedup conserva
 
     await orchestrator.runScm(id);
     expect(scmPrompts.length).toBeGreaterThanOrEqual(2);
-    // Batch 2's prompt MUST ALREADY see edificio_luxo_manhattan created by Batch 1!
-    expect(scmPrompts[1]).toContain('edificio_luxo_manhattan');
+    // Batch 2's prompt MUST ALREADY see museu_brumalta created by Batch 1!
+    expect(scmPrompts[1]).toContain('museu_brumalta');
 
     const allLocs = await store.listLocations(id);
-    // No duplicate for Edifício de Luxo em Manhattan
-    const luxuryLocs = allLocs.filter((l) => l.name === 'Edifício de Luxo em Manhattan');
-    expect(luxuryLocs).toHaveLength(1);
-    expect(luxuryLocs[0].id).toBe('edificio_luxo_manhattan');
-    expect(luxuryLocs[0].notableFacts).toEqual(
-      expect.arrayContaining(['Leilão secreto no 40º andar', 'Vidraça destruída'])
+    // No duplicate for Museu de Brumalta
+    const museums = allLocs.filter((l) => l.name === 'Museu de Brumalta');
+    expect(museums).toHaveLength(1);
+    expect(museums[0].id).toBe('museu_brumalta');
+    expect(museums[0].notableFacts).toEqual(
+      expect.arrayContaining(['Exposição de fósseis no térreo', 'Vitrine aberta'])
     );
 
     // Two distinct warehouses in different regions stay separate
@@ -1435,7 +1435,7 @@ describe('Rodada 2 · Correções da Segunda Revisão Técnica', () => {
           atmosphere: 'Calma',
           currentState: 'Vazia',
           notableObjects: [],
-          typicalOccupants: ['Juliano'],
+          typicalOccupants: ['Dario'],
         },
         {
           id: 'oficina_interna',
@@ -1468,7 +1468,7 @@ describe('Rodada 2 · Correções da Segunda Revisão Técnica', () => {
       const body = JSON.parse(String(init?.body ?? '{}'));
       capturedMsgs = body.messages ?? [];
       return makeOpenAiSseResponse(
-        `[[NARRATOR]] A sala está silenciosa; o som distante de ferramentas vem do subsolo.\n<SCENE_STATE>{"timeCategory":"dialogue","locationName":"Sala de Estar"}</SCENE_STATE>`
+        `[[NARRATOR]] O piso vibra com as batidas de um martelo na oficina do subsolo.\n<SCENE_STATE>{"timeCategory":"dialogue","locationName":"Sala de Estar"}</SCENE_STATE>`
       );
     });
     await setProviderOpenAi('narrator');
@@ -1490,24 +1490,24 @@ describe('Rodada 2 · Correções da Segunda Revisão Técnica', () => {
 
   it('R2-5: local deduplicado pelo SCM remapeia currentLocationId da ficha do NPC para o ID canônico existente', async () => {
     await store.saveLocation(id, LocationFileSchema.parse({
-      id: 'edificio_luxo_manhattan',
-      name: 'Edifício de Luxo em Manhattan',
+      id: 'museu_brumalta',
+      name: 'Museu de Brumalta',
       scope: 'canonical',
       category: 'city_landmark',
-      region: 'Manhattan, NY',
+      region: 'Brumalta, Arquipélago Azul',
       description: 'Torre privada.',
       updatedAt: new Date().toISOString(),
     }));
 
     await store.applyScmUpdates(id, ...first, {
-      summaryMarkdown: 'Victor Vance estava no edifício central.',
+      summaryMarkdown: 'Victor Vance estava no museu central.',
       keyEvents: [],
       characterUpserts: [
         {
           id: 'victor_vance_ref',
           name: 'Victor Vance',
           status: 'active',
-          currentLocationId: 'edificio_luxo_alt_id',
+          currentLocationId: 'museu_alt_id',
           addGoals: [],
           addSecrets: [],
           addMemories: [],
@@ -1515,12 +1515,12 @@ describe('Rodada 2 · Correções da Segunda Revisão Técnica', () => {
       ],
       locationUpserts: [
         {
-          id: 'edificio_luxo_alt_id',
-          name: 'Edifício de Luxo em Manhattan',
-          region: 'Manhattan, NY',
+          id: 'museu_alt_id',
+          name: 'Museu de Brumalta',
+          region: 'Brumalta, Arquipélago Azul',
           addFeatures: [],
           addSecrets: [],
-          addNotableFacts: ['Negociação no 40º andar'],
+          addNotableFacts: ['Restauro no térreo'],
           subLocationUpserts: [],
         },
       ],
@@ -1529,7 +1529,7 @@ describe('Rodada 2 · Correções da Segunda Revisão Técnica', () => {
     });
 
     const reloadedChar = await store.getCharacter(id, 'victor_vance_ref');
-    expect(reloadedChar?.currentLocationId).toBe('edificio_luxo_manhattan');
+    expect(reloadedChar?.currentLocationId).toBe('museu_brumalta');
     expect(await store.getLocation(id, reloadedChar!.currentLocationId)).not.toBeNull();
   });
 
@@ -1624,7 +1624,7 @@ describe('Rodada 2 · Correções da Segunda Revisão Técnica', () => {
   });
 
   it('R2-7: parser preserva 12 sucessos, placar aplica integralmente contra rolagem de 12 e bloqueia excesso alucinado', async () => {
-    const raw12 = `Impacto devastador!\n<COMBAT_UPDATE>{"targets":[{"name":"Juggernaut","threatLevel":8,"constitution":8,"addSuccesses":12,"notes":"Golpe crítico"}]}</COMBAT_UPDATE>`;
+    const raw12 = `Impacto devastador!\n<COMBAT_UPDATE>{"targets":[{"name":"Bastião","threatLevel":8,"constitution":8,"addSuccesses":12,"notes":"Golpe crítico"}]}</COMBAT_UPDATE>`;
     const parsed = parseNarratorDirectives(raw12, 'hero_world_yze');
     expect(parsed.combatUpdate?.targets[0]?.addSuccesses).toBe(12);
 
@@ -1761,36 +1761,36 @@ describe('Rodada 2 · Correções da Segunda Revisão Técnica', () => {
     expect(ep4.combatTrackers?.find((t) => t.name === 'Sentinela')?.currentSuccesses).toBe(2);
   });
 
-  it('R3-2: locais homônimos ("galpao" Manhattan vs "galpao_brooklyn" Brooklyn) nunca se sobrescrevem em nenhuma ordem de atualização', async () => {
+  it('R3-2: locais homônimos ("galpao" Brumalta vs "galpao_rochedo" Rochedo) nunca se sobrescrevem em nenhuma ordem de atualização', async () => {
     const now = new Date().toISOString();
     await store.saveLocation(id, LocationFileSchema.parse({
       id: 'galpao',
       name: 'Galpão',
       scope: 'canonical',
       category: 'city_landmark',
-      region: 'Manhattan',
-      description: 'Galpão em Manhattan.',
+      region: 'Brumalta',
+      description: 'Galpão em Brumalta.',
       updatedAt: now,
     }));
     await store.saveLocation(id, LocationFileSchema.parse({
-      id: 'galpao_brooklyn',
+      id: 'galpao_rochedo',
       name: 'Galpão',
       scope: 'canonical',
       category: 'city_landmark',
-      region: 'Brooklyn',
-      description: 'Galpão no Brooklyn.',
+      region: 'Rochedo',
+      description: 'Galpão no Rochedo.',
       updatedAt: now,
     }));
 
-    // Order A: Update ONLY galpao_brooklyn + NPC points to exact existing ID "galpao" -> MUST stay "galpao"!
+    // Order A: Update ONLY galpao_rochedo + NPC points to exact existing ID "galpao" -> MUST stay "galpao"!
     await store.applyScmUpdates(id, ...first, {
-      summaryMarkdown: 'Lote atualiza Galpão do Brooklyn enquanto Ana está no Galpão de Manhattan.',
+      summaryMarkdown: 'Lote atualiza Galpão do Rochedo enquanto Ana está no Galpão de Brumalta.',
       keyEvents: [],
       locationUpserts: [
         {
-          id: 'galpao_brooklyn',
+          id: 'galpao_rochedo',
           name: 'Galpão',
-          region: 'Brooklyn',
+          region: 'Rochedo',
           currentState: 'Vigiado',
           addFeatures: [],
           addSecrets: [],
@@ -1800,7 +1800,7 @@ describe('Rodada 2 · Correções da Segunda Revisão Técnica', () => {
       ],
       characterUpserts: [
         {
-          id: 'ana_manhattan',
+          id: 'ana_brumalta',
           name: 'Ana',
           status: 'active',
           currentLocationId: 'galpao',
@@ -1812,17 +1812,17 @@ describe('Rodada 2 · Correções da Segunda Revisão Técnica', () => {
       relationUpserts: [],
       playerUpdates: { addNotes: [], addInventory: [], removeInventory: [], addConditions: [], removeConditions: [] },
     });
-    expect((await store.getCharacter(id, 'ana_manhattan'))?.currentLocationId).toBe('galpao');
+    expect((await store.getCharacter(id, 'ana_brumalta'))?.currentLocationId).toBe('galpao');
 
-    // Order B: Update ONLY galpao + NPC points to exact existing ID "galpao_brooklyn" -> MUST stay "galpao_brooklyn"!
+    // Order B: Update ONLY galpao + NPC points to exact existing ID "galpao_rochedo" -> MUST stay "galpao_rochedo"!
     await store.applyScmUpdates(id, ...first, {
-      summaryMarkdown: 'Lote atualiza Galpão de Manhattan enquanto Bruno está no Galpão do Brooklyn.',
+      summaryMarkdown: 'Lote atualiza Galpão de Brumalta enquanto Bruno está no Galpão do Rochedo.',
       keyEvents: [],
       locationUpserts: [
         {
           id: 'galpao',
           name: 'Galpão',
-          region: 'Manhattan',
+          region: 'Brumalta',
           currentState: 'Fechado',
           addFeatures: [],
           addSecrets: [],
@@ -1832,10 +1832,10 @@ describe('Rodada 2 · Correções da Segunda Revisão Técnica', () => {
       ],
       characterUpserts: [
         {
-          id: 'bruno_brooklyn',
+          id: 'bruno_rochedo',
           name: 'Bruno',
           status: 'active',
-          currentLocationId: 'galpao_brooklyn',
+          currentLocationId: 'galpao_rochedo',
           addGoals: [],
           addSecrets: [],
           addMemories: [],
@@ -1844,7 +1844,7 @@ describe('Rodada 2 · Correções da Segunda Revisão Técnica', () => {
       relationUpserts: [],
       playerUpdates: { addNotes: [], addInventory: [], removeInventory: [], addConditions: [], removeConditions: [] },
     });
-    expect((await store.getCharacter(id, 'bruno_brooklyn'))?.currentLocationId).toBe('galpao_brooklyn');
+    expect((await store.getCharacter(id, 'bruno_rochedo'))?.currentLocationId).toBe('galpao_rochedo');
   });
 
   it('R3-3: refazer resposta preserva a anotação manual de um inimigo recém-criado (mesmo em múltiplas regenerações)', async () => {

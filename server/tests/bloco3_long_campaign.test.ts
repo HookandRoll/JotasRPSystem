@@ -59,7 +59,7 @@ beforeEach(async () => {
   const created = await store.createCampaign({
     name: 'Campanha Bloco 3',
     system: 'hero_world_yze',
-    playerName: 'Juliano',
+    playerName: 'Dario',
     startDateISO: '2026-03-14',
   });
   id = created.meta.id;
@@ -157,7 +157,7 @@ describe('Bloco 3 · Campanha Longa, Relações, KV-Cache e Qualidade', () => {
 
     // Later repair: fear drops by -6 (8 -> 2) with affinityDelta 0 -> expressed affinity rebounds automatically to 8!
     await store.applyScmUpdates(id, ...first, {
-      summaryMarkdown: 'Juliano demonstrou controle e reparou a confiança emocional.',
+      summaryMarkdown: 'Dario recuperou os mapas e reconquistou a confiança da equipe.',
       keyEvents: [],
       characterUpserts: [],
       locationUpserts: [],
