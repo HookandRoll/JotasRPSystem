@@ -31,6 +31,7 @@ import {
   TimelineSchema,
   WorldHistoryEventSchema,
   WorldStateSchema,
+  WorldTurnTriggerSchema,
 } from '@rps/shared';
 import fs from 'node:fs/promises';
 import { FileMemoryStore, slugifyId } from './storage/fileStore.js';
@@ -259,10 +260,12 @@ export function createApp(store: FileMemoryStore) {
     try {
       const body = z
         .object({
-          trigger: z.enum(['between_arcs', 'between_seasons', 'manual']).default('manual'),
+          trigger: WorldTurnTriggerSchema.default('manual'),
           recentOutcomeSummary: z.string().optional(),
           timePassedHint: z.string().optional(),
           playerNote: z.string().optional(),
+          maxTimePassedDays: z.number().int().min(0).max(365).optional(),
+          preserveContinuityBrief: z.boolean().optional(),
         })
         .parse(req.body ?? {});
       res.json(await orchestrator.runWorldStateRegenerator(getParam(req, 'id'), body));

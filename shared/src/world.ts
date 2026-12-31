@@ -727,9 +727,12 @@ export const WorldTurnEventSchema = z.object({
 });
 export type WorldTurnEvent = z.infer<typeof WorldTurnEventSchema>;
 
+export const WorldTurnTriggerSchema = z.enum(['between_arcs', 'between_seasons', 'major_event', 'manual']);
+export type WorldTurnTrigger = z.infer<typeof WorldTurnTriggerSchema>;
+
 export const WorldTurnReportSchema = z.object({
   id: z.string().min(1),
-  trigger: z.enum(['between_arcs', 'between_seasons', 'manual']),
+  trigger: WorldTurnTriggerSchema,
   headline: z.string().min(1),
   timePassedLabel: z.string().default('Alguns dias'),
   timePassedDays: z.number().int().min(0).default(3),

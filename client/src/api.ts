@@ -39,6 +39,7 @@ import type {
   WorldHistoryEvent,
   WorldState,
   WorldTurnReport,
+  WorldTurnTrigger,
   XpAwardEntry,
   YzeRollInput,
   YzeRollResult,
@@ -223,10 +224,12 @@ export const api = {
   regenerateWorldState: (
     campaignId: string,
     payload: {
-      trigger: 'between_arcs' | 'between_seasons' | 'manual';
+      trigger: WorldTurnTrigger;
       recentOutcomeSummary?: string;
       timePassedHint?: string;
       playerNote?: string;
+      maxTimePassedDays?: number;
+      preserveContinuityBrief?: boolean;
     }
   ) =>
     jsonReq<{ report: WorldTurnReport; snapshot: CampaignSnapshot }>(

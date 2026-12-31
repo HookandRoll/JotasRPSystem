@@ -353,6 +353,7 @@ export const WorldRegenerationOutputSchema = z.object({
       newStanceTowardPlayer: z
         .enum(['allied', 'friendly', 'neutral', 'wary', 'fearful', 'hostile'])
         .optional(),
+      newLeader: z.string().optional(),
       newGoal: z.string().optional(),
       newActivity: z.string().optional(),
       reactionToPlayer: z.string().optional(),

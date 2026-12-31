@@ -48,6 +48,7 @@ import {
   type KeeperUpdateOutput,
   type WorldRegenerationOutput,
   type WorldTurnReport,
+  type WorldTurnTrigger,
 } from '@rps/shared';
 import { decodeSettings, encodeSettings, hasUnprotectedKey } from './secrets.js';
 import { transaction, recover, inside, atomicWriteFile, readText, removeFile, appendLine, names, exists } from './campaignTransaction.js';
@@ -1803,9 +1804,10 @@ export class FileMemoryStore {
 
   async applyWorldRegeneration(
     campaignId: string,
-    trigger: 'between_arcs' | 'between_seasons' | 'manual',
+    trigger: WorldTurnTrigger,
     triggerContext: string,
-    regen: WorldRegenerationOutput
+    regen: WorldRegenerationOutput,
+    opts?: { preserveContinuityBrief?: boolean }
   ): Promise<{ report: WorldTurnReport; worldState: WorldState; timeline: Timeline }> {
     const now = new Date().toISOString();
     const [worldState, currentTimeline] = await Promise.all([
@@ -1856,6 +1858,7 @@ export class FileMemoryStore {
         existing.power = clamp(existing.power + fu.powerDelta, 1, 10);
         existing.influence = clamp(existing.influence + fu.influenceDelta, 0, 10);
         if (fu.newStanceTowardPlayer) existing.stanceTowardPlayer = fu.newStanceTowardPlayer;
+        if (fu.newLeader?.trim()) existing.leader = fu.newLeader.trim();
         if (fu.newGoal) existing.currentGoal = fu.newGoal;
         if (fu.newActivity) existing.currentActivity = fu.newActivity;
         if (fu.reactionToPlayer) existing.reactionToPlayer = fu.reactionToPlayer;
@@ -1891,7 +1894,9 @@ export class FileMemoryStore {
     }
 
     if (regen.updatedWorldSummary) worldState.summary = regen.updatedWorldSummary;
-    worldState.continuityBrief = regen.updatedContinuityBrief;
+    if (!opts?.preserveContinuityBrief || !worldState.continuityBrief.trim()) {
+      worldState.continuityBrief = regen.updatedContinuityBrief;
+    }
     worldState.activeFacts = dedupeStrings([...worldState.activeFacts, ...regen.addPublicFacts]).slice(-25);
 
     const [savedWorldState, savedTimeline] = await Promise.all([

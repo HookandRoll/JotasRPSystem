@@ -1,6 +1,6 @@
 import type {
   Arc, Episode, Season, CampaignSnapshot, CharacterTier, AiCastGenerationOutput,
-  WorldHistoryEvent, GmdNetworkProposalOutput, WorldRegenerationOutput, PlotSeed,
+  WorldHistoryEvent, GmdNetworkProposalOutput, WorldRegenerationOutput, WorldTurnTrigger, PlotSeed,
   GmdSeasonPlanOutput, RollResult, TranscriptEntry, ScmUpdateOutput, KeeperUpdateOutput,
   GmdNextEpisodeOutput,
 } from '@rps/shared';
@@ -274,12 +274,18 @@ export function buildMockNetworkProposal(
 
 export function buildMockWorldRegeneration(
   snapshot: CampaignSnapshot,
-  trigger: 'between_arcs' | 'between_seasons' | 'manual',
+  trigger: WorldTurnTrigger,
   contextSummary: string,
   timePassedHint?: string
 ): WorldRegenerationOutput {
-  const days = trigger === 'between_seasons' ? 30 : 7;
-  const timeLabel = timePassedHint || (trigger === 'between_seasons' ? '1 mês' : '1 semana');
+  const days = trigger === 'between_seasons' ? 30 : trigger === 'major_event' ? 0 : 7;
+  const timeLabel =
+    timePassedHint ||
+    (trigger === 'between_seasons'
+      ? '1 mês'
+      : trigger === 'major_event'
+        ? 'Continuação imediata (eventos paralelos no mesmo dia)'
+        : '1 semana');
   const factions = snapshot.worldState.factions;
 
   const hostileFac = factions.find((f) => f.stanceTowardPlayer === 'hostile' || f.stanceTowardPlayer === 'wary');

@@ -286,9 +286,10 @@ export function WorldVaultView({ snapshot, onRefresh }: WorldVaultViewProps) {
   const [portraitBusy, setPortraitBusy] = useState(false);
 
   // Factions & World State Regenerator state
-  const [regenTrigger, setRegenTrigger] = useState<'between_arcs' | 'between_seasons' | 'manual'>('between_arcs');
+  const [regenTrigger, setRegenTrigger] = useState<'between_arcs' | 'between_seasons' | 'manual'>('manual');
   const [regenSummary, setRegenSummary] = useState('');
-  const [regenTimeHint, setRegenTimeHint] = useState('2 semanas');
+  const [regenTimeHint, setRegenTimeHint] = useState('Continuação imediata (mesmo dia)');
+  const [regenKeepDate, setRegenKeepDate] = useState(true);
   const [regenBusy, setRegenBusy] = useState(false);
   const [newFacName, setNewFacName] = useState('');
   const [newFacKind, setNewFacKind] = useState<FactionKind>('faction');
@@ -302,7 +303,10 @@ export function WorldVaultView({ snapshot, onRefresh }: WorldVaultViewProps) {
       await api.regenerateWorldState(snapshot.meta.id, {
         trigger: regenTrigger,
         recentOutcomeSummary: regenSummary.trim() || undefined,
-        timePassedHint: regenTimeHint.trim() || undefined,
+        timePassedHint: regenKeepDate
+          ? 'Continuação imediata (0 dias — eventos paralelos no mesmo dia; NÃO avance o calendário)'
+          : regenTimeHint.trim() || undefined,
+        ...(regenKeepDate ? { maxTimePassedDays: 0, preserveContinuityBrief: true } : {}),
       });
       setRegenSummary('');
       await onRefresh();
@@ -1653,19 +1657,26 @@ export function WorldVaultView({ snapshot, onRefresh }: WorldVaultViewProps) {
                     onChange={(e) => {
                       const val = e.target.value as 'between_arcs' | 'between_seasons' | 'manual';
                       setRegenTrigger(val);
-                      setRegenTimeHint(val === 'between_seasons' ? '2 meses' : val === 'between_arcs' ? '2 semanas' : '3 dias');
+                      if (val === 'manual') {
+                        setRegenKeepDate(true);
+                        setRegenTimeHint('Continuação imediata (mesmo dia)');
+                      } else {
+                        setRegenKeepDate(false);
+                        setRegenTimeHint(val === 'between_seasons' ? '2 meses' : '2 semanas');
+                      }
                     }}
                     className="md:col-span-3 rounded-xl border border-slate-700 bg-[#0b0f18] px-3 py-2 text-xs text-slate-100"
                   >
+                    <option value="manual">Giro Manual do Mundo</option>
                     <option value="between_arcs">Entre Arcos</option>
                     <option value="between_seasons">Entre Seasons (Salto Maior)</option>
-                    <option value="manual">Giro Manual do Mundo</option>
                   </select>
                   <input
                     value={regenTimeHint}
+                    disabled={regenKeepDate}
                     onChange={(e) => setRegenTimeHint(e.target.value)}
                     placeholder="Tempo passado (ex: 2 semanas, 3 meses)"
-                    className="md:col-span-3 rounded-xl border border-slate-700 bg-[#0b0f18] px-3 py-2 text-xs text-slate-100"
+                    className="md:col-span-3 rounded-xl border border-slate-700 bg-[#0b0f18] px-3 py-2 text-xs text-slate-100 disabled:opacity-50"
                   />
                   <input
                     value={regenSummary}
@@ -1674,6 +1685,18 @@ export function WorldVaultView({ snapshot, onRefresh }: WorldVaultViewProps) {
                     className="md:col-span-6 rounded-xl border border-slate-700 bg-[#0b0f18] px-3 py-2 text-xs text-slate-100"
                   />
                 </div>
+
+                <label className="flex items-center gap-2 text-xs text-slate-300 select-none cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={regenKeepDate}
+                    onChange={(e) => setRegenKeepDate(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-slate-600 bg-[#0b0f18] accent-amber-500"
+                  />
+                  <span>
+                    Manter data atual (<strong>0 dias</strong> — atualiza facções e boletim sem avançar o calendário nem sobrescrever o Continuity Brief)
+                  </span>
+                </label>
 
                 <button
                   type="button"
@@ -1826,8 +1849,10 @@ export function WorldVaultView({ snapshot, onRefresh }: WorldVaultViewProps) {
                               ? 'Entre Seasons'
                               : turn.trigger === 'between_arcs'
                                 ? 'Entre Arcos'
-                                : 'Giro Manual'}{' '}
-                            · +{turn.timePassedLabel}
+                                : turn.trigger === 'major_event'
+                                  ? 'Evento Crítico (Morte / Sumiço / Clock)'
+                                  : 'Giro Manual'}{' '}
+                            · {turn.timePassedDays === 0 ? turn.timePassedLabel : `+${turn.timePassedLabel}`}
                           </span>
                           <h4 className="mt-1 text-base font-bold text-white">{turn.headline}</h4>
                         </div>

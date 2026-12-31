@@ -58,6 +58,7 @@ import {
   type TurnTimeCategory,
   type WorldRegenerationOutput,
   type WorldTurnReport,
+  type WorldTurnTrigger,
   type WorldHistoryEvent,
   type XpAwardEntry,
 } from '@rps/shared';
@@ -636,6 +637,67 @@ function liteDnDNarratedDamageCap(roll: LiteDnDRollResult, player: PlayerSheet):
   return Math.max(1, count * sides + bonus);
 }
 
+export interface MajorWorldTurnTriggers {
+  characterEvents: string[];
+  clockEvents: string[];
+  reasons: string[];
+  shouldTrigger: boolean;
+}
+
+export function detectMajorWorldTurnTriggers(
+  before: Pick<CampaignSnapshot, 'characters' | 'worldState'>,
+  after: Pick<CampaignSnapshot, 'characters' | 'worldState'>,
+  priorReasons: string[] = []
+): MajorWorldTurnTriggers {
+  const beforeStatusById = new Map(before.characters.map((c) => [c.id, c.status]));
+  const characterEvents: string[] = [];
+
+  for (const ch of after.characters) {
+    const prev = beforeStatusById.get(ch.id);
+    if (ch.status === 'dead' && prev !== 'dead') {
+      characterEvents.push(`${ch.name} (dado como morto)`);
+    } else if (ch.status === 'missing' && prev !== 'missing' && prev !== 'dead') {
+      characterEvents.push(`${ch.name} (dado como desaparecido)`);
+    }
+  }
+
+  const normClock = (name: string) =>
+    name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+  const isClockTriggered = (c: { status: string; current: number; max: number }) =>
+    c.status === 'triggered' || c.current >= c.max;
+  const beforeClocks = before.worldState.clocks ?? [];
+  const clockEvents: string[] = [];
+
+  for (const cl of after.worldState.clocks ?? []) {
+    if (!isClockTriggered(cl)) continue;
+    const prev = beforeClocks.find(
+      (b) => b.id === cl.id || normClock(b.name) === normClock(cl.name)
+    );
+    if (!prev || !isClockTriggered(prev)) {
+      clockEvents.push(`Clock "${cl.name}" disparou (${cl.current}/${cl.max})`);
+    }
+  }
+
+  const reasons: string[] = [];
+  const seen = new Set<string>();
+  for (const item of [...priorReasons, ...characterEvents, ...clockEvents]) {
+    const clean = item.trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      reasons.push(clean);
+    }
+  }
+
+  return {
+    characterEvents,
+    clockEvents,
+    reasons,
+    shouldTrigger: reasons.length > 0,
+  };
+}
+
 function coerceOptionalInt(val: unknown): number | undefined {
   if (typeof val === 'number' && Number.isFinite(val)) return Math.round(val);
   if (typeof val === 'string') {
@@ -1087,15 +1149,16 @@ export class AgentOrchestrator {
   }
 
   // =============================================
-  // 0C. KEEPER: World State Regenerator (Between Arcs / Between Seasons / Manual)
+  // 0C. KEEPER: World State Regenerator (Between Arcs / Between Seasons / Major Event / Manual)
   // =============================================
   async runWorldStateRegenerator(
     campaignId: string,
     opts: {
-      trigger: 'between_arcs' | 'between_seasons' | 'manual';
+      trigger: WorldTurnTrigger;
       recentOutcomeSummary?: string;
       timePassedHint?: string;
       maxTimePassedDays?: number;
+      preserveContinuityBrief?: boolean;
       playerNote?: string;
     }
   ): Promise<{ report: WorldTurnReport; snapshot: CampaignSnapshot }> {
@@ -1116,45 +1179,78 @@ export class AgentOrchestrator {
         .join('\n\n') ||
       snapshot.worldState.summary;
 
+    const zeroDayRule =
+      opts.maxTimePassedDays === 0
+        ? `REGRA DE TEMPO ESTRITA: este giro ocorre em PARALELO no mesmo dia/noite (timePassedDays DEVE ser 0 — NÃO avance o calendário nem narre saltos de dias/semanas).`
+        : '';
+
     const sysPrompt = [
       `Você é o WORLD STATE REGENERATOR (operado pelo Keeper) de um universo vivo de RPG.`,
-      `Sua missão é fazer o mundo GIRAR entre Arcos ou Seasons, combinando:`,
-      `1. "direct_reaction": facções ou vilões diretamente impactados pelo feito do jogador (ex: derrotar um grande vilão faz uma facção rival ficar com MEDO — stance "fearful" — e evitar confronto direto).`,
+      `Sua missão é fazer o mundo GIRAR entre Arcos, Seasons ou após EVENTOS CRÍTICOS (morte/desaparecimento de personagem relevante ou disparo de relógio de ameaça), combinando:`,
+      `1. "direct_reaction": facções ou vilões diretamente impactados pelo feito do jogador (ex: queda/sumiço de um líder abre vácuo de poder, sucessão em "newLeader", retaliação ou recuo por medo — stance "fearful" — e redefinição imediata de objetivos/atividades).`,
       `2. "indirect_ripple": grupos que observam de longe e ajustam planos ou aproveitam o vácuo de poder.`,
       `3. "unaffected_own_life": OBRIGATÓRIO incluir eventos onde o mundo gira DE FORMA INDEPENDENTE ou personagens/núcleos menores veem a notícia e NÃO SE IMPORTAM (continuam vivendo sua própria vida, dramas cotidianos, aluguel atrasado, brigas internas, guerras em outros países/planetas!).`,
       `O universo NÃO gira só ao redor do jogador!`,
+      zeroDayRule,
+      `ATENÇÃO ÀS FACÇÕES: sempre que um líder de facção morrer, desaparecer ou cair (status dead/missing) ou um clock disparar, atualize a facção em "factionUpdates" (incluindo "newLeader" se houver sucessão/vácuo de liderança, novo "newGoal", "newActivity", "reactionToPlayer" e "addRecentEvent").`,
       `Responda APENAS JSON válido em pt-BR no schema:`,
       `{`,
       `  "headline": string,`,
       `  "timePassedLabel": string,`,
       `  "timePassedDays": number,`,
       `  "events": [{ "factionId": string, "actorName": string, "impactLevel": "direct_reaction"|"indirect_ripple"|"unaffected_own_life", "scope": "personal"|"local"|"regional"|"global", "title": string, "description": string, "howTheyViewPlayer": string }],`,
-      `  "factionUpdates": [{ "factionId": string, "powerDelta": number, "influenceDelta": number, "newStanceTowardPlayer": "allied"|"friendly"|"neutral"|"wary"|"fearful"|"hostile", "newGoal": string, "newActivity": string, "reactionToPlayer": string, "addRecentEvent": string }],`,
+      `  "factionUpdates": [{ "factionId": string, "powerDelta": number, "influenceDelta": number, "newStanceTowardPlayer": "allied"|"friendly"|"neutral"|"wary"|"fearful"|"hostile", "newLeader": string, "newGoal": string, "newActivity": string, "reactionToPlayer": string, "addRecentEvent": string }],`,
       `  "characterMemoryUpdates": [{ "characterId": string, "addMemory": string, "newGoal": string }],`,
       `  "addPublicFacts": string[],`,
       `  "updatedWorldSummary": string,`,
       `  "updatedContinuityBrief": string`,
       `}`,
-    ].join('\n');
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const clocksText =
+      snapshot.worldState.clocks.length > 0
+        ? snapshot.worldState.clocks
+            .map(
+              (c) =>
+                `- ${c.name}: ${c.current}/${c.max} [${c.status === 'triggered' || c.current >= c.max ? 'DISPARADO!' : c.status}] — ${c.description}`
+            )
+            .join('\n')
+        : '- Nenhum relógio registrado.';
+
+    const fallenChars = snapshot.characters.filter((c) => c.status === 'dead' || c.status === 'missing');
+    const fallenCharsBlock =
+      fallenChars.length > 0
+        ? `⚠️ PERSONAGENS MORTOS OU DESAPARECIDOS (CONSIDERE VÁCUO DE PODER / REPERCUSSÃO):\n${fallenChars
+            .map(
+              (c) =>
+                `- id="${c.id}" | ${c.name} (${c.role}) | status=${c.status}${c.subStatus ? `/${c.subStatus}` : ''}${c.subStatusNote ? ` — ${c.subStatusNote}` : ''}`
+            )
+            .join('\n')}`
+        : '';
 
     const userPrompt = [
       `Campanha: ${snapshot.meta.name} | Universo: ${snapshot.meta.universe}`,
-      `Gatilho: ${opts.trigger} | Tempo sugerido: ${opts.timePassedHint || (opts.trigger === 'between_seasons' ? '1 a 3 meses' : '1 a 2 semanas')}`,
+      `Gatilho: ${opts.trigger} | Tempo sugerido: ${opts.timePassedHint || (opts.trigger === 'between_seasons' ? '1 a 3 meses' : opts.trigger === 'major_event' ? 'Continuação imediata (0 dias)' : '1 a 2 semanas')}`,
       `Protagonista: ${snapshot.player.name}`,
       `Timeline atual: ${snapshot.timeline.currentInWorldDate}`,
-      `O que acabou de acontecer no Arco/Season:\n${contextSummary}`,
+      snapshot.worldState.continuityBrief ? `Continuity Brief atual:\n${snapshot.worldState.continuityBrief}` : '',
+      `Relógios de Ameaça (Clocks):\n${clocksText}`,
+      fallenCharsBlock,
+      `O que acabou de acontecer na campanha:\n${contextSummary}`,
       `Facções & Núcleos / Atores Solo existentes:\n${
         snapshot.worldState.factions.length > 0
           ? snapshot.worldState.factions
               .map(
                 (f) =>
-                  `- id="${f.id}" | ${f.name} [${f.kind}] | Líder: ${f.leader || '—'} | Território: ${f.territory || '—'} | Poder ${f.power}/10 | Postura: ${f.stanceTowardPlayer} | Objetivo: ${f.currentGoal} | Membros: ${f.memberIds.join(', ')}`
+                  `- id="${f.id}" | ${f.name} [${f.kind}] | Líder: ${f.leader || '—'} | Território: ${f.territory || '—'} | Poder ${f.power}/10 | Postura: ${f.stanceTowardPlayer} | Objetivo: ${f.currentGoal} | Atividade: ${f.currentActivity || '—'} | Membros: ${f.memberIds.join(', ')}`
               )
               .join('\n')
           : '- Nenhuma facção cadastrada ainda (crie eventos coerentes com o universo e o elenco).'
       }`,
-      `NPCs catalogados:\n${snapshot.characters.map((c) => `- id="${c.id}" | ${c.name} [${c.tier}] (${c.role})`).join('\n') || '- Nenhum'}`,
-      opts.playerNote?.trim() ? `Observação / foco pedido pelo jogador: ${opts.playerNote.trim()}` : '',
+      `NPCs catalogados:\n${snapshot.characters.map((c) => `- id="${c.id}" | ${c.name} [${c.tier} | status=${c.status}${c.subStatus && c.subStatus !== 'available' ? `/${c.subStatus}` : ''}] (${c.role})`).join('\n') || '- Nenhum'}`,
+      opts.playerNote?.trim() ? `Observação / foco do gatilho: ${opts.playerNote.trim()}` : '',
     ]
       .filter(Boolean)
       .join('\n\n');
@@ -1176,11 +1272,15 @@ export class AgentOrchestrator {
       }
     }
 
+    const preserveContinuityBrief =
+      opts.preserveContinuityBrief ?? (opts.maxTimePassedDays === 0 || opts.trigger === 'major_event');
+
     const { report } = await this.store.applyWorldRegeneration(
       campaignId,
       opts.trigger,
-      contextSummary.slice(0, 300),
-      regenOutput
+      (opts.playerNote?.trim() || contextSummary).slice(0, 300),
+      regenOutput,
+      { preserveContinuityBrief }
     );
 
     return {
@@ -3094,7 +3194,9 @@ export class AgentOrchestrator {
       digest: string;
       output: ScmUpdateOutput;
       relationTotals?: Record<string, EpisodeRelationDeltaTotals>;
+      majorWorldTurnReasons?: string[];
     };
+    const beforeCharactersForWorldTurn = snapshot.characters;
     const saved = await this.store.readRecord<Cursor>(campaignId, 'checkpoints', key);
     const digest = (offset: number) => checkpointTranscriptDigest(transcript.slice(0, offset));
     const legacyDigest = (offset: number) => crypto.createHash('sha256')
@@ -3237,7 +3339,20 @@ export class AgentOrchestrator {
       await this.refreshCharacterMemoryDigests(campaignId, Array.from(touchedMemoryCharIds), settings.agents.scm);
     }
 
-    await this.store.writeRecord(campaignId, 'checkpoints', key, { offset, digest: digest(offset), output, relationTotals });
+    const afterCharactersForWorldTurn = await this.store.listCharacters(campaignId);
+    const scmMajorTriggers = detectMajorWorldTurnTriggers(
+      { characters: beforeCharactersForWorldTurn, worldState: snapshot.worldState },
+      { characters: afterCharactersForWorldTurn, worldState: snapshot.worldState },
+      saved?.majorWorldTurnReasons ?? []
+    );
+
+    await this.store.writeRecord(campaignId, 'checkpoints', key, {
+      offset,
+      digest: digest(offset),
+      output,
+      relationTotals,
+      ...(scmMajorTriggers.reasons.length > 0 ? { majorWorldTurnReasons: scmMajorTriggers.reasons } : {}),
+    });
     // Clear any superseded provisional rolling summary now that an official SCM checkpoint covers these entries
     await this.store.writeRecord(campaignId, 'rolling_summaries', key, null);
     return { output, stats };
@@ -4088,6 +4203,54 @@ export class AgentOrchestrator {
       // Never block episode completion if XP evaluation encounters an issue
     }
 
+    // 2C. Automatic World State Regenerator on Major Events (dead/missing NPC or triggered threat clock)
+    // Runs BEFORE the GMD plans the next episode with 0 days elapsed so factions/worldTurns immediately react!
+    let majorEventWorldTurnRan = false;
+    const cpKey = [activeSeasonId, activeArcId, activeEpisodeId].join('--');
+    const savedCheckpoint = await this.store.readRecord<{
+      offset: number;
+      digest: string;
+      output: ScmUpdateOutput;
+      relationTotals?: Record<string, EpisodeRelationDeltaTotals>;
+      majorWorldTurnReasons?: string[];
+    }>(campaignId, 'checkpoints', cpKey);
+    const afterKeeperSnapshot = await this.store.getCampaignSnapshot(campaignId);
+    const majorTriggers = detectMajorWorldTurnTriggers(
+      initialSnapshot,
+      afterKeeperSnapshot,
+      savedCheckpoint?.majorWorldTurnReasons ?? []
+    );
+    if (majorTriggers.shouldTrigger) {
+      try {
+        const regen = await this.runWorldStateRegenerator(campaignId, {
+          trigger: 'major_event',
+          recentOutcomeSummary: scmRes.output.summaryMarkdown,
+          timePassedHint:
+            'Continuação imediata (0 dias de salto — reações paralelas no mundo aos eventos críticos do episódio; NÃO avance o calendário)',
+          maxTimePassedDays: 0,
+          preserveContinuityBrief: true,
+          playerNote: `Gatilhos críticos disparados neste episódio: ${majorTriggers.reasons.join(' ; ')}`,
+        });
+        majorEventWorldTurnRan = true;
+        if (savedCheckpoint?.majorWorldTurnReasons?.length) {
+          const { majorWorldTurnReasons: _cleared, ...restCp } = savedCheckpoint;
+          await this.store.writeRecord(campaignId, 'checkpoints', cpKey, restCp);
+        }
+        steps.push({
+          agent: 'keeper',
+          status: 'ok',
+          summary: `World State Regenerator (Evento Crítico — ${majorTriggers.reasons.join(', ')}): "${regen.report.headline}" (${regen.report.events.length} eventos no mundo).`,
+          details: regen.report,
+        });
+      } catch (err) {
+        steps.push({
+          agent: 'keeper',
+          status: 'error',
+          summary: `World State Regenerator (Evento Crítico) falhou sem bloquear encerramento: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    }
+
     // 3. GMD: Rewrite if needed & create Next Episode
     const [settings, updatedSnapshot] = await Promise.all([
       this.store.getSettings(),
@@ -4383,21 +4546,23 @@ export class AgentOrchestrator {
           ? 'Continuação imediata (0 dias de salto — eventos paralelos no mundo ocorrendo no mesmo dia/noite; NÃO avance dias nem pule compromissos agendados)'
           : `${maxArcSkipDays} dias entre arcos (máximo permitido: ${maxArcSkipDays} dias)`;
 
-      try {
-        const regen = await this.runWorldStateRegenerator(campaignId, {
-          trigger: 'between_arcs',
-          recentOutcomeSummary: scmRes.output.summaryMarkdown,
-          timePassedHint: arcTimePassedHint,
-          maxTimePassedDays: maxArcSkipDays,
-        });
-        steps.push({
-          agent: 'keeper',
-          status: 'ok',
-          summary: `World State Regenerator (Entre Arcos): "${regen.report.headline}" (${regen.report.events.length} eventos no mundo).`,
-          details: regen.report,
-        });
-      } catch (err) {
-        throw new Error('Não foi possível atualizar o mundo entre arcos.', { cause: err });
+      if (!(majorEventWorldTurnRan && maxArcSkipDays === 0)) {
+        try {
+          const regen = await this.runWorldStateRegenerator(campaignId, {
+            trigger: 'between_arcs',
+            recentOutcomeSummary: scmRes.output.summaryMarkdown,
+            timePassedHint: arcTimePassedHint,
+            maxTimePassedDays: maxArcSkipDays,
+          });
+          steps.push({
+            agent: 'keeper',
+            status: 'ok',
+            summary: `World State Regenerator (Entre Arcos): "${regen.report.headline}" (${regen.report.events.length} eventos no mundo).`,
+            details: regen.report,
+          });
+        } catch (err) {
+          throw new Error('Não foi possível atualizar o mundo entre arcos.', { cause: err });
+        }
       }
     } else {
       await this.store.saveArc(campaignId, currentArc);
